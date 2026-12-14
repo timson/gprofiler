@@ -15,6 +15,9 @@ on:
   push:
     tags:
       - '**'
+  schedule:
+    # Run weekly on Sunday at 00:00 UTC to keep cache warm
+    - cron: '0 0 * * 0'
 
 jobs:
   build-executable-x64:
@@ -26,14 +29,35 @@ jobs:
          fetch-depth: 0
          submodules: true
 
-     # TODO: Add docker layer caching when GitHub Actions cache is stabilized and works good with "satackey/action-docker-layer-caching@v0.0.11"
+     - name: Set up Docker Buildx
+       uses: docker/setup-buildx-action@v3
+
+     - name: Login to GitHub Container Registry
+       uses: docker/login-action@v3
+       with:
+         registry: ghcr.io
+         username: ${{ github.actor }}
+         password: ${{ secrets.GITHUB_TOKEN }}
+
      - name: Build gProfiler executable
-       # Using BuildKit although it has another cache mechanism which is not supported by satackey/action-docker-layer-caching@v0.0.11
-       # We tried to cache using buildx cache (cache-from, cache-to flags) and got strange behavior when caching,
-       # decided not to use buildkit here to get nice caches.
        run: |
         mkdir -p output
-        ./scripts/build_x86_64_executable.sh
+        REPO_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+        ./scripts/build_x86_64_executable.sh \
+          --cache-from type=gha \
+          --cache-to type=gha,mode=max \
+          --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-pyspy:latest \
+          --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-rbspy:latest \
+          --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-dotnet:latest \
+          --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-perf:latest \
+          --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-phpspy:latest \
+          --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-async-profiler-glibc:latest \
+          --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-async-profiler-musl:latest \
+          --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-burn:latest \
+          --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-node-musl:latest \
+          --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-bcc:latest \
+          --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-node-glibc:latest \
+          --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-python-base:latest
         mv build/x86_64/gprofiler output/gprofiler_x86_64
         cp output/gprofiler_x86_64 output/gprofiler  # for backwards compatibility, we upload both with arch suffix and without
 
@@ -46,9 +70,13 @@ jobs:
 
   test-executable-x64:
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-    runs-on: ubuntu-latest  # the tests which use ruby/node/python etc and run at non-root privs, fail to read the files when running
-                           # on ubuntu-22.04/ubuntu-latest:
-                           # stderr: ruby: Permission denied -- /home/runner/work/gprofiler/gprofiler/tests/containers/ruby/fibonacci.rb (LoadError)
+    # Runner choice:
+    # - Not ubuntu-26.04 (ubuntu-latest since Nov 2026): the py-spy tests fail on the runner's system Python 3.14
+    #   (waagent), and Ruby 3.0.2 (supported by the bundled rbspy; 3.0.7 is not) isn't available there.
+    # - Not ubuntu-22.04 (seen when this job ran there): the tests which use ruby/node/python etc. run at non-root
+    #   privs and fail to read the files:
+    #   stderr: ruby: Permission denied -- /home/runner/work/gprofiler/gprofiler/tests/containers/ruby/fibonacci.rb (LoadError)
+    runs-on: ubuntu-24.04
     needs: build-executable-x64
     strategy:
       fail-fast: false
@@ -61,7 +89,6 @@ jobs:
           - ubuntu:20.04
           - ubuntu:20.10
           - ubuntu:22.04
-          - centos:6
           - centos:7
           - centos:8
           - debian:8
@@ -90,7 +117,7 @@ jobs:
       - name: Install Ruby
         uses: ruby/setup-ruby@v1
         with:
-          ruby-version: 3.0.2
+          ruby-version: 3.0.2  # bundled rbspy (v0.12.1) does not support newer 3.0.x, e.g. 3.0.7
 
       - name: Checkout Code
         uses: actions/checkout@v3
@@ -122,12 +149,34 @@ jobs:
        run: scripts/setup_runner_requirements.sh
 
      - name: Set up Docker Buildx
-       uses: docker/setup-buildx-action@v2
+       uses: docker/setup-buildx-action@v3
+
+     - name: Login to GitHub Container Registry
+       uses: docker/login-action@v3
+       with:
+         registry: ghcr.io
+         username: ${{ github.actor }}
+         password: ${{ secrets.GITHUB_TOKEN }}
 
      - name: Build gProfiler executable
        run: |
          mkdir -p output
-         ./scripts/build_aarch64_executable.sh
+         REPO_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+         ./scripts/build_aarch64_executable.sh \
+           --cache-from type=gha \
+           --cache-to type=gha,mode=max \
+           --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-pyspy:latest \
+           --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-rbspy:latest \
+           --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-dotnet:latest \
+           --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-perf:latest \
+           --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-phpspy:latest \
+           --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-async-profiler-glibc:latest \
+           --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-async-profiler-musl:latest \
+           --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-burn:latest \
+           --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-node-musl:latest \
+           --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-bcc:latest \
+           --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-node-glibc:latest \
+           --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-python-base:latest
          mv build/aarch64/gprofiler output/gprofiler_aarch64
 
      - name: Upload the executables as job artifacts
@@ -189,6 +238,16 @@ jobs:
         submodules: true
         fetch-depth: 0
 
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+
+    - name: Login to GitHub Container Registry
+      uses: docker/login-action@v3
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
     - name: Download executables from the previous job
       uses: actions/download-artifact@v4
       with:
@@ -200,7 +259,13 @@ jobs:
     - name: Build gProfiler image
       # see https://github.com/docker/buildx/issues/1507 about the --provenance flag, I decided to go safe without the extra manifest.
       # --skip-exe-build needs to be first!
-      run: ./scripts/build_x86_64_container.sh --skip-exe-build --provenance=false --build-arg EXE_PATH=output/gprofiler_x86_64 -t gprofiler_x86_64
+      run: |
+        REPO_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+        ./scripts/build_x86_64_container.sh --skip-exe-build --provenance=false --build-arg EXE_PATH=output/gprofiler_x86_64 -t gprofiler_x86_64 \
+          --load \
+          --cache-from type=gha \
+          --cache-to type=gha,mode=max \
+          --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-python-base:latest
 
     - name: Export gProfiler image
       run: mkdir -p output && docker image save gprofiler_x86_64 > output/gprofiler_x86_64.img
@@ -305,14 +370,15 @@ jobs:
       - name: Get and verify tag value
         run: ./scripts/verify_tag.sh
 
-      - name: Login to DockerHub
-        uses: docker/login-action@v1
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v1
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download executables from the previous job
         uses: actions/download-artifact@v4
@@ -320,17 +386,33 @@ jobs:
           name: gprofiler_aarch64
           path: output/
 
-      # TODO: Add docker layer caching when GitHub Actions cache is stabilized and works good with "satackey/action-docker-layer-caching@v0.0.11"
-      - name: Build and push
+      - name: Build
         run: |
           set -x
 
           BASE_IMAGE="${{ env.GH_REPO }}:${{ env.RELEASE_VERSION }}"
           AARCH64_IMAGE="$BASE_IMAGE-aarch64"
+          REPO_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
 
-          # build & push Aarch64
+          # build Aarch64 (no push yet, to avoid Docker Hub token scope issues)
           # --skip-exe-build needs to be first!
-          ./scripts/build_aarch64_container.sh --skip-exe-build --provenance=false --build-arg EXE_PATH=output/gprofiler_aarch64 -t "$AARCH64_IMAGE" --push
+          ./scripts/build_aarch64_container.sh --skip-exe-build --provenance=false --build-arg EXE_PATH=output/gprofiler_aarch64 -t "$AARCH64_IMAGE" --load \
+            --cache-from type=gha \
+            --cache-to type=gha,mode=max \
+            --cache-from type=registry,ref=ghcr.io/${REPO_LOWER}/gprofiler-python-base:latest
+
+      - name: Login to DockerHub
+        uses: docker/login-action@v1
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push
+        run: |
+          set -x
+          BASE_IMAGE="${{ env.GH_REPO }}:${{ env.RELEASE_VERSION }}"
+          AARCH64_IMAGE="$BASE_IMAGE-aarch64"
+          docker push "$AARCH64_IMAGE"
 
   deploy-container:
     if: startsWith(github.ref, 'refs/tags/')
@@ -358,14 +440,14 @@ jobs:
           name: gprofiler_x86_64.img
           path: output/
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
       - name: Login to DockerHub
         uses: docker/login-action@v1
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v1
 
       - name: Push manifest
         run: |

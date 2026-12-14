@@ -33,7 +33,7 @@ import humanfriendly
 from granulate_utils.linux.ns import is_root, is_running_in_init_pid
 from granulate_utils.linux.process import is_process_running
 from granulate_utils.metadata.cloud import get_aws_execution_env
-from psutil import NoSuchProcess, Process
+from psutil import NoSuchProcess, Process, process_iter
 from requests import RequestException, Timeout
 
 from gprofiler import __version__
@@ -43,9 +43,15 @@ from gprofiler.client import (
     DEFAULT_UPLOAD_TIMEOUT,
     ProfilerAPIClient,
 )
-from gprofiler.consts import CPU_PROFILING_MODE
+from gprofiler.consts import (
+    CPU_PROFILING_MODE,
+    DEFAULT_GPU_PROFILING_FREQUENCY,
+    GPU_PROFILING_MODE,
+    MAX_GPU_PROFILING_FREQUENCY,
+)
 from gprofiler.containers_client import ContainerNamesClient
 from gprofiler.diagnostics import log_diagnostics, set_diagnostics
+from gprofiler.dynamic_profiling_management.heartbeat import DynamicGProfilerManager, HeartbeatClient
 from gprofiler.exceptions import APIError, NoProfilersEnabledError
 from gprofiler.gprofiler_types import ProcessToProfileData, UserArgs, integers_list, positive_integer
 from gprofiler.hw_metrics import HWMetricsMonitor, HWMetricsMonitorBase, NoopHWMetricsMonitor
@@ -60,10 +66,17 @@ from gprofiler.metadata.system_metadata import get_hostname, get_run_mode, get_s
 from gprofiler.platform import is_aarch64, is_linux, is_windows
 from gprofiler.profiler_state import ProfilerState
 from gprofiler.profilers.factory import get_profilers
-from gprofiler.profilers.profiler_base import NoopProfiler, ProcessProfilerBase, ProfilerInterface
+from gprofiler.profilers.perf import SystemProfiler
+from gprofiler.profilers.profiler_base import NoopProfiler, ProcessProfilerBase, ProfilerInterface, SystemProfilerBase
 from gprofiler.profilers.registry import get_profilers_registry
 from gprofiler.state import State, init_state
-from gprofiler.system_metrics import Metrics, NoopSystemMetricsMonitor, SystemMetricsMonitor, SystemMetricsMonitorBase
+from gprofiler.system_metrics import (
+    Metrics,
+    NoopSystemMetricsMonitor,
+    SystemMetricsMonitor,
+    SystemMetricsMonitorBase,
+    sanitize_ext_metrics,
+)
 from gprofiler.usage_loggers import CgroupsUsageLogger, NoopUsageLogger, UsageLoggerInterface
 from gprofiler.utils import (
     TEMPORARY_STORAGE_PATH,
@@ -109,6 +122,7 @@ class GProfiler:
         rootless: bool,
         profiler_api_client: Optional[ProfilerAPIClient],
         collect_metrics: bool,
+        collect_psi_metrics: bool,
         collect_metadata: bool,
         enrichment_options: EnrichmentOptions,
         state: State,
@@ -137,6 +151,7 @@ class GProfiler:
         self._remote_logs_handler = remote_logs_handler
         self._profile_api_version = profile_api_version
         self._collect_metrics = collect_metrics
+        self._collect_psi_metrics = collect_psi_metrics
         self._collect_metadata = collect_metadata
         self._enrichment_options = enrichment_options
         self._static_metadata: Optional[ProfileMetadata] = None
@@ -167,12 +182,17 @@ class GProfiler:
             profiling_mode=profiling_mode,
             container_names_client=container_names_client,
             processes_to_profile=processes_to_profile,
+            max_processes_per_profiler=int(user_args.get("max_processes_per_profiler", 0) or 0),
+            max_system_processes_for_system_profilers=int(
+                user_args.get("max_system_processes_for_system_profilers", 0) or 0
+            ),
         )
         self.system_profiler, self.process_profilers = get_profilers(user_args, profiler_state=self._profiler_state)
         self._usage_logger = usage_logger
         if self._collect_metrics:
             self._system_metrics_monitor: SystemMetricsMonitorBase = SystemMetricsMonitor(
-                self._profiler_state.stop_event
+                self._profiler_state.stop_event,
+                collect_psi=self._collect_psi_metrics,
             )
         else:
             self._system_metrics_monitor = NoopSystemMetricsMonitor()
@@ -218,13 +238,52 @@ class GProfiler:
         if self._rotating_output and os.path.basename(prev_output) != last_output_name:
             prev_output.unlink(missing_ok=True)
 
+    def _generate_flamegraph_html(
+        self,
+        collapsed_data: str,
+        local_start_time: datetime.datetime,
+        local_end_time: datetime.datetime,
+    ) -> Optional[str]:
+        """Generate flamegraph HTML from collapsed stack data.
+
+        Args:
+            collapsed_data: Collapsed stack data (with metadata stripped)
+            local_start_time: Profile start time
+            local_end_time: Profile end time
+
+        Returns:
+            Flamegraph HTML as a string, or None if generation fails
+        """
+        try:
+            start_ts = get_iso8601_format_time(local_start_time)
+            end_ts = get_iso8601_format_time(local_end_time)
+            flamegraph_html = (
+                Path(resource_path("flamegraph/flamegraph_template.html"))
+                .read_bytes()
+                .replace(
+                    b"{{{JSON_DATA}}}",
+                    run_process(
+                        [resource_path("burn"), "convert", "--type=folded"],
+                        suppress_log=True,
+                        stdin=collapsed_data.encode(),
+                        stop_event=self._profiler_state.stop_event,
+                        timeout=10,
+                    ).stdout,
+                )
+                .replace(b"{{{START_TIME}}}", start_ts.encode())
+                .replace(b"{{{END_TIME}}}", end_ts.encode())
+            )
+            return flamegraph_html.decode("utf-8")
+        except Exception as e:
+            logger.warning(f"Failed to generate flamegraph HTML: {e}")
+            return None
+
     def _generate_output_files(
         self,
         collapsed_data: str,
         local_start_time: datetime.datetime,
         local_end_time: datetime.datetime,
     ) -> None:
-        start_ts = get_iso8601_format_time(local_start_time)
         end_ts = get_iso8601_format_time(local_end_time)
         base_filename = os.path.join(self._output_dir, "profile_{}".format(escape_filename(end_ts)))
         collapsed_path = base_filename + ".col"
@@ -237,28 +296,14 @@ class GProfiler:
 
         if self._flamegraph:
             flamegraph_path = base_filename + ".html"
-            flamegraph_data = (
-                Path(resource_path("flamegraph/flamegraph_template.html"))
-                .read_bytes()
-                .replace(
-                    b"{{{JSON_DATA}}}",
-                    run_process(
-                        [resource_path("burn"), "convert", "--type=folded"],
-                        suppress_log=True,
-                        stdin=stripped_collapsed_data.encode(),
-                        stop_event=self._profiler_state.stop_event,
-                        timeout=10,
-                    ).stdout,
-                )
-                .replace(b"{{{START_TIME}}}", start_ts.encode())
-                .replace(b"{{{END_TIME}}}", end_ts.encode())
-            )
-            Path(flamegraph_path).write_bytes(flamegraph_data)
+            flamegraph_html = self._generate_flamegraph_html(stripped_collapsed_data, local_start_time, local_end_time)
+            if flamegraph_html:
+                Path(flamegraph_path).write_bytes(flamegraph_html.encode("utf-8"))
 
-            # point last_flamegraph.html at the new file; and possibly, delete the previous one.
-            self._update_last_output("last_flamegraph.html", flamegraph_path)
+                # point last_flamegraph.html at the new file; and possibly, delete the previous one.
+                self._update_last_output("last_flamegraph.html", flamegraph_path)
 
-            logger.info(f"Saved flamegraph to {flamegraph_path}")
+                logger.info(f"Saved flamegraph to {flamegraph_path}")
 
     def _strip_extra_data(self, collapsed_data: str) -> str:
         """
@@ -279,12 +324,38 @@ class GProfiler:
         self._system_metrics_monitor.start()
         self._hw_metrics_monitor.start()
 
+        # Check if system should skip continuous profilers due to process count
+        skip_system_profilers = False
+        if (
+            isinstance(self.system_profiler, SystemProfiler)
+            and self._profiler_state.max_system_processes_for_system_profilers > 0
+        ):
+            try:
+                total_processes = len(list(process_iter()))
+                if total_processes > self._profiler_state.max_system_processes_for_system_profilers:
+                    skip_system_profilers = True
+                    logger.warning(
+                        f"Skipping system profilers (perf) - {total_processes} processes exceed threshold "
+                        f"of {self._profiler_state.max_system_processes_for_system_profilers}. "
+                        f"Runtime profilers (py-spy, Java, etc.) will continue normally."
+                    )
+                else:
+                    logger.debug(
+                        f"System process count: {total_processes} "
+                        f"(threshold: {self._profiler_state.max_system_processes_for_system_profilers})"
+                    )
+            except Exception as e:
+                logger.warning(f"Could not count system processes, continuing with all profilers: {e}")
+
         for prof in list(self.all_profilers):
             try:
+                # Skip system profilers if threshold exceeded
+                if skip_system_profilers and prof is self.system_profiler:
+                    logger.info(f"Skipping {prof.__class__.__name__} due to high system process count")
+                    continue
+
                 prof.start()
             except Exception:
-                # the SystemProfiler is handled separately - let the user run with '--perf-mode none' if they
-                # wish so.
                 if prof is self.system_profiler:
                     raise
 
@@ -320,23 +391,68 @@ class GProfiler:
                 future_name = future.name  # type: ignore # hack, add the profiler's name to the Future object
                 logger.exception(f"{future_name} profiling failed")
 
-        local_end_time = local_start_time + datetime.timedelta(seconds=(time.monotonic() - monotonic_start_time))
-
         try:
             system_result = system_future.result()
         except Exception:
-            logger.critical(
-                "Running perf failed; consider running gProfiler with '--perf-mode disabled' to avoid using perf",
-            )
+            logger.critical(f"Running {self.system_profiler.name} failed")
             raise
+        local_end_time = local_start_time + datetime.timedelta(seconds=(time.monotonic() - monotonic_start_time))
         metadata = (
             get_current_metadata(cast(ProfileMetadata, self._static_metadata))
             if self._collect_metadata
             else {"hostname": get_hostname()}
         )
         metadata.update({"profiling_mode": self._profiler_state.profiling_mode})
+
+        # Add sampling event information if custom event is being used
+        if isinstance(self.system_profiler, SystemProfiler) and self.system_profiler._custom_event_name:
+            from gprofiler.platform import get_hypervisor_vendor
+            from gprofiler.utils.hw_events import get_event_type, get_perf_available_events, get_precise_modifier
+
+            event_name = self.system_profiler._custom_event_name
+            hypervisor_vendor = get_hypervisor_vendor()
+            perf_events = get_perf_available_events()
+            event_type = get_event_type(event_name, perf_events)
+
+            # Use "custom" as fallback if event_type is None or empty
+            effective_type = event_type if event_type else "custom"
+            modifier = get_precise_modifier(event_name, effective_type, hypervisor_vendor)
+
+            metadata.update(
+                {
+                    "sampling_event": event_name,
+                    "sampling_mode": "period" if self.system_profiler._perf_period else "frequency",
+                    "precise_modifier": modifier,
+                }
+            )
+
+            if self.system_profiler._perf_period:
+                metadata.update({"sampling_period": self.system_profiler._perf_period})
+            else:
+                metadata.update({"sampling_frequency": self.system_profiler._frequency})
+        elif isinstance(self.system_profiler, SystemProfiler):
+            # Default CPU time-based profiling
+            metadata.update(
+                {
+                    "sampling_event": "cpu-time",
+                    "sampling_mode": "frequency",
+                    "sampling_frequency": self.system_profiler._frequency,
+                }
+            )
+        elif isinstance(self.system_profiler, SystemProfilerBase):
+            metadata.update(self.system_profiler.get_profile_metadata())
+        else:
+            # NoopProfiler - use default values
+            metadata.update(
+                {
+                    "sampling_event": "cpu-time",
+                    "sampling_mode": "frequency",
+                    "sampling_frequency": 11,
+                }
+            )
         metrics = self._system_metrics_monitor.get_metrics()
         hwmetrics = self._hw_metrics_monitor.get_hw_metrics()
+        metrics.ext = sanitize_ext_metrics({**metrics.ext, **hwmetrics.ext})
         if hwmetrics is None:
             logger.info("No hw metrics were collected")
         else:
@@ -356,6 +472,41 @@ class GProfiler:
             logger.warning("External metadata is stale, ignoring it")
             external_app_metadata = {}
 
+        # Generate flamegraph HTML if flamegraph is enabled
+        flamegraph_html = None
+        if self._flamegraph:
+            # Create a temporary merged result to generate flamegraph from
+            # Use the same logic as merged_result to ensure consistency
+            if NoopProfiler.is_noop_profiler(self.system_profiler):
+                temp_merged = concatenate_profiles(
+                    process_profiles=process_profiles,
+                    container_names_client=None,
+                    enrichment_options=self._enrichment_options,
+                    metadata=metadata,
+                    metrics=metrics,
+                    hwmetrics=hwmetrics,
+                    external_app_metadata=external_app_metadata,
+                )
+            else:
+                temp_merged = merge_profiles(
+                    perf_pid_to_profiles=system_result,
+                    process_profiles=process_profiles,
+                    container_names_client=None,
+                    enrichment_options=self._enrichment_options,
+                    metadata=metadata,
+                    metrics=metrics,
+                    hwmetrics=hwmetrics,
+                    external_app_metadata=external_app_metadata,
+                )
+
+            # Strip metadata to get just the stacks
+            stripped_collapsed_data = self._strip_extra_data(temp_merged)
+
+            # Generate flamegraph HTML using the extracted method
+            flamegraph_html = self._generate_flamegraph_html(stripped_collapsed_data, local_start_time, local_end_time)
+            if flamegraph_html:
+                logger.info("Generated flamegraph HTML for profile data")
+
         if NoopProfiler.is_noop_profiler(self.system_profiler):
             assert system_result == {}, system_result  # should be empty!
             merged_result = concatenate_profiles(
@@ -365,6 +516,7 @@ class GProfiler:
                 metadata=metadata,
                 metrics=metrics,
                 hwmetrics=hwmetrics,
+                flamegraph_html=flamegraph_html,
                 external_app_metadata=external_app_metadata,
             )
 
@@ -377,6 +529,7 @@ class GProfiler:
                 metadata=metadata,
                 metrics=metrics,
                 hwmetrics=hwmetrics,
+                flamegraph_html=flamegraph_html,
                 external_app_metadata=external_app_metadata,
             )
 
@@ -527,8 +680,10 @@ def parse_cmd_args() -> configargparse.Namespace:
         "--profiling-frequency",
         type=positive_integer,
         dest="frequency",
-        help=f"Profiler frequency in Hz (default: {DEFAULT_SAMPLING_FREQUENCY}), to be used only in CPU profiling "
-        f"(--mode=cpu, also the default mode)",
+        help=(
+            f"CPU sampling or GPU output frequency in Hz (defaults: CPU {DEFAULT_SAMPLING_FREQUENCY}, "
+            f"GPU {DEFAULT_GPU_PROFILING_FREQUENCY})"
+        ),
     )
     parser.add_argument(
         "-d",
@@ -568,10 +723,10 @@ def parse_cmd_args() -> configargparse.Namespace:
     parser.add_argument(
         "--mode",
         dest="profiling_mode",
-        choices=["cpu", "allocation", "none"],
-        default="cpu",
+        choices=[CPU_PROFILING_MODE, GPU_PROFILING_MODE, "allocation", "none"],
+        default=CPU_PROFILING_MODE,
         help="Select gProfiler's profiling mode, default is %(default)s, available options are "
-        "%(choices)s; allocation will profile only Java processes",
+        "%(choices)s; gpu will profile Intel GPUs and allocation will profile only Java processes",
     )
     parser.add_argument(
         "--alloc-interval",
@@ -595,6 +750,25 @@ def parse_cmd_args() -> configargparse.Namespace:
         " given multiple times will append pids to one list",
     )
     parser.add_argument(
+        "--max-processes-runtime-profiler",
+        dest="max_processes_per_profiler",
+        type=positive_integer,
+        default=0,
+        help="Maximum number of processes to profile per runtime profiler (0=unlimited). "
+        "When exceeded, profiles only the top N processes by CPU usage. "
+        "Does not affect system-wide profilers (perf, eBPF). Default: %(default)s",
+    )
+    parser.add_argument(
+        "--skip-system-profilers-above",
+        dest="max_system_processes_for_system_profilers",
+        type=positive_integer,
+        default=0,
+        help="Skip system-wide profilers (perf only) when total system processes exceed this threshold (0=unlimited). "
+        "When exceeded, prevents perf profiler from starting to reduce resource usage on busy systems. "
+        "PyPerf has its own threshold via --python-skip-pyperf-profiler-above. "
+        "Runtime profilers (py-spy, Java, etc.) continue normally with --max-processes limiting. Default: %(default)s",
+    )
+    parser.add_argument(
         "--rootless",
         action="store_true",
         default=False,
@@ -605,6 +779,32 @@ def parse_cmd_args() -> configargparse.Namespace:
     )
 
     _add_profilers_arguments(parser)
+
+    # Custom perf event arguments
+    perf_event_options = parser.add_argument_group("Perf Event")
+    perf_event_options.add_argument(
+        "--perf-event",
+        type=str,
+        dest="perf_event",
+        help="Specify a perf event for flamegraph generation (e.g., cache-misses, page-faults, sched:sched_switch). "
+        "When specified, only perf profiler will be active and all language-specific profilers will be disabled. "
+        "Event can be from 'perf list' or a custom event defined in hw_events.json.",
+    )
+    perf_event_options.add_argument(
+        "--perf-event-period",
+        type=int,
+        dest="perf_event_period",
+        help="Use period-based sampling instead of frequency (-c instead of -F). "
+        "Specify the number of events between samples (e.g., 10000 for sampling every 10000 events). "
+        "Only valid with --perf-event.",
+    )
+    perf_event_options.add_argument(
+        "--hw-events-file",
+        type=str,
+        dest="hw_events_file",
+        help="Path to a JSON file containing custom PMU event definitions. "
+        "Only valid with --perf-event. If not specified, only built-in perf events are available.",
+    )
 
     spark_options = parser.add_argument_group("Spark")
 
@@ -782,6 +982,14 @@ def parse_cmd_args() -> configargparse.Namespace:
     )
 
     parser.add_argument(
+        "--disable-psi-metrics",
+        action="store_false",
+        default=True,
+        dest="collect_psi_metrics",
+        help="Disable collecting and sending Linux pressure stall information to the Performance Studio",
+    )
+
+    parser.add_argument(
         "--disable-metadata-collection",
         action="store_false",
         default=True,
@@ -861,6 +1069,22 @@ def parse_cmd_args() -> configargparse.Namespace:
         "The file modification indicates the last snapshot time.",
     )
 
+    parser.add_argument(
+        "--enable-heartbeat-server",
+        action="store_true",
+        dest="enable_heartbeat_server",
+        default=False,
+        help="Enable heartbeat communication with server for dynamic profiling commands",
+    )
+
+    parser.add_argument(
+        "--heartbeat-interval",
+        type=positive_integer,
+        dest="heartbeat_interval",
+        default=30,
+        help="Interval in seconds for sending heartbeats to server (default: %(default)s)",
+    )
+
     if is_linux() and not is_aarch64():
         hw_metrics_options = parser.add_argument_group("hardware metrics")
         hw_metrics_options.add_argument(
@@ -892,6 +1116,14 @@ def parse_cmd_args() -> configargparse.Namespace:
     args.perf_inject = args.nodejs_mode == "perf"
     args.perf_node_attach = args.nodejs_mode == "attach-maps"
 
+    # Validate --perf-event-period and -f/--frequency are mutually exclusive
+    # Must check before defaults are applied (args.frequency is None if not explicitly provided)
+    if args.perf_event_period and args.frequency is not None:
+        parser.error(
+            "--perf-event-period and -f/--frequency are mutually exclusive. "
+            "Use --perf-event-period for period-based sampling or -f for frequency-based sampling."
+        )
+
     if args.profiling_mode == CPU_PROFILING_MODE:
         if args.alloc_interval:
             parser.error("--alloc-interval is only allowed in allocation profiling (--mode=allocation)")
@@ -903,6 +1135,15 @@ def parse_cmd_args() -> configargparse.Namespace:
         if not args.alloc_interval:
             args.alloc_interval = DEFAULT_ALLOC_INTERVAL
         args.frequency = humanfriendly.parse_size(args.alloc_interval, binary=True)
+    elif args.profiling_mode == GPU_PROFILING_MODE:
+        if args.alloc_interval is not None:
+            parser.error("--alloc-interval is only allowed in allocation profiling (--mode=allocation)")
+        if args.rootless:
+            parser.error("--rootless is not supported in gpu profiling")
+        if args.frequency is None:
+            args.frequency = DEFAULT_GPU_PROFILING_FREQUENCY
+        elif args.frequency > MAX_GPU_PROFILING_FREQUENCY:
+            parser.error(f"-f|--frequency cannot exceed {MAX_GPU_PROFILING_FREQUENCY} in gpu profiling")
 
     if args.subcommand == UPLOAD_FILE_SUBCOMMAND:
         args.upload_results = True
@@ -935,6 +1176,48 @@ def parse_cmd_args() -> configargparse.Namespace:
 
     if args.profile_spawned_processes and args.pids_to_profile is not None:
         parser.error("--pids is not allowed when profiling spawned processes")
+
+    if args.enable_heartbeat_server:
+        if not args.upload_results:
+            parser.error("--enable-heartbeat-server requires --upload-results to be enabled")
+        if not args.server_token:
+            parser.error("--enable-heartbeat-server requires --token to be provided")
+        if not args.service_name:
+            parser.error("--enable-heartbeat-server requires --service-name to be provided")
+
+    # Validate --perf-event-period only works with --perf-event
+    if args.perf_event_period and not args.perf_event:
+        parser.error("--perf-event-period requires --perf-event to be specified")
+
+    # Validate --hw-events-file only works with --perf-event
+    if getattr(args, "hw_events_file", None) and not args.perf_event:
+        parser.error("--hw-events-file requires --perf-event to be specified")
+
+    # Validate --perf-event only works with cpu profiling mode
+    if args.perf_event and args.profiling_mode != CPU_PROFILING_MODE:
+        parser.error("--perf-event is only supported in cpu profiling mode (--mode=cpu)")
+
+    # Validate and resolve perf event arguments
+    if args.perf_event:
+        from gprofiler.platform import get_hypervisor_vendor
+        from gprofiler.utils.hw_events import validate_and_get_event_args, validate_event_with_fallback
+
+        try:
+            # Detect hypervisor
+            hypervisor_vendor = get_hypervisor_vendor()
+
+            # Validate and resolve event
+            hw_events_file = getattr(args, "hw_events_file", None)
+            event_args = validate_and_get_event_args(args.perf_event, hypervisor_vendor, hw_events_file)
+
+            # Test accessibility with fallback
+            validated_args = validate_event_with_fallback(args.perf_event, event_args, hypervisor_vendor)
+
+            # Store resolved event args in args
+            args.perf_event_args = validated_args
+
+        except (ValueError, RuntimeError) as e:
+            parser.error(f"Perf event validation failed: {e}")
 
     return args
 
@@ -987,7 +1270,9 @@ def verify_preconditions(args: configargparse.Namespace, processes_to_profile: O
 
     try:
         if is_linux() and not grab_gprofiler_mutex():
-            sys.exit(0)
+            # Another gProfiler instance is running (or lock is held).
+            # Treat as a precondition failure (exit with error status).
+            sys.exit(1)
     except Exception:
         traceback.print_exc()
         print(
@@ -1018,6 +1303,7 @@ def log_system_info() -> None:
     logger.info(f"Total RAM: {system_info.memory_capacity_mb / 1024:.2f} GB")
     logger.info(f"Linux distribution: {system_info.os_name} | {system_info.os_release} | {system_info.os_codename}")
     logger.info(f"libc version: {system_info.libc_type}-{system_info.libc_version}")
+    logger.info(f"Hypervisor: {system_info.hypervisor}")
     logger.info(f"Hostname: {system_info.hostname}")
 
 
@@ -1063,6 +1349,12 @@ def pids_to_processes(args: configargparse.Namespace) -> Optional[List[Process]]
         return processes_to_profile
     else:
         return None
+
+
+def log_startup(args: configargparse.Namespace) -> None:
+    sensitive_args = {"server_token"}
+    arguments = {name: value for name, value in vars(args).items() if name not in sensitive_args}
+    logger.info("Running gProfiler", version=__version__, arguments=arguments)
 
 
 def warn_about_deprecated_args(args: configargparse.Namespace) -> None:
@@ -1116,9 +1408,7 @@ def main() -> None:
     usage_logger = CgroupsUsageLogger(logger, "/") if args.log_usage else NoopUsageLogger()
 
     try:
-        logger.info(
-            "Running gProfiler", version=__version__, commandline=" ".join(sys.argv[1:]), arguments=args.__dict__
-        )
+        log_startup(args)
         if processes_to_profile is not None:
             logger.info("Target PIDs given by --pids", pids=[process.pid for process in processes_to_profile])
         if args.controller_pid is not None:
@@ -1215,37 +1505,62 @@ def main() -> None:
 
         ApplicationIdentifiers.init(enrichment_options)
         set_diagnostics(args.diagnostics)
-        gprofiler = GProfiler(
-            output_dir=args.output_dir,
-            flamegraph=args.flamegraph,
-            rotating_output=args.rotating_output,
-            rootless=args.rootless,
-            profiler_api_client=profiler_api_client,
-            collect_metrics=args.collect_metrics,
-            collect_metadata=args.collect_metadata,
-            enrichment_options=enrichment_options,
-            state=state,
-            usage_logger=usage_logger,
-            user_args=args.__dict__,
-            duration=args.duration,
-            profile_api_version=args.profile_api_version,
-            profiling_mode=args.profiling_mode,
-            collect_hw_metrics=getattr(args, "collect_hw_metrics", False),
-            profile_spawned_processes=args.profile_spawned_processes,
-            remote_logs_handler=remote_logs_handler,
-            controller_process=controller_process,
-            processes_to_profile=processes_to_profile,
-            external_metadata_path=external_metadata_path,
-            heartbeat_file_path=heartbeat_file_path,
-            perfspect_path=perfspect_path,
-            perfspect_duration=getattr(args, "tool_perfspect_duration", 60),
-            verbose=args.verbose,
-        )
-        logger.info("gProfiler initialized and ready to start profiling")
-        if args.continuous:
-            gprofiler.run_continuous()
+
+        # Check if heartbeat server mode is enabled FIRST
+        if args.enable_heartbeat_server:
+            # Create heartbeat client
+            heartbeat_client = HeartbeatClient(
+                api_server=args.api_server,
+                service_name=args.service_name,
+                server_token=args.server_token,
+                verify=args.verify,
+            )
+
+            # Create dynamic profiler manager
+            manager = DynamicGProfilerManager(args, heartbeat_client)
+            manager.heartbeat_interval = args.heartbeat_interval
+
+            try:
+                logger.info("Starting heartbeat mode - waiting for server commands...")
+                manager.start_heartbeat_loop()
+            except KeyboardInterrupt:
+                logger.info("Received interrupt signal, stopping heartbeat mode...")
+            finally:
+                manager.stop()
         else:
-            gprofiler.run_single()
+            # Normal profiling mode
+            gprofiler = GProfiler(
+                output_dir=args.output_dir,
+                flamegraph=args.flamegraph,
+                rotating_output=args.rotating_output,
+                rootless=args.rootless,
+                profiler_api_client=profiler_api_client,
+                collect_metrics=args.collect_metrics,
+                collect_psi_metrics=args.collect_psi_metrics,
+                collect_metadata=args.collect_metadata,
+                enrichment_options=enrichment_options,
+                state=state,
+                usage_logger=usage_logger,
+                user_args=args.__dict__,
+                duration=args.duration,
+                profile_api_version=args.profile_api_version,
+                profiling_mode=args.profiling_mode,
+                collect_hw_metrics=getattr(args, "collect_hw_metrics", False),
+                profile_spawned_processes=args.profile_spawned_processes,
+                remote_logs_handler=remote_logs_handler,
+                controller_process=controller_process,
+                processes_to_profile=processes_to_profile,
+                external_metadata_path=external_metadata_path,
+                heartbeat_file_path=heartbeat_file_path,
+                perfspect_path=perfspect_path,
+                perfspect_duration=getattr(args, "tool_perfspect_duration", 60),
+                verbose=args.verbose,
+            )
+            logger.info("gProfiler initialized and ready to start profiling")
+            if args.continuous:
+                gprofiler.run_continuous()
+            else:
+                gprofiler.run_single()
 
     except KeyboardInterrupt:
         pass

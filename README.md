@@ -60,6 +60,7 @@ For each profiling session (each profiling duration), gProfiler produces outputs
 
 * `--no-java` or `--java-mode disabled`: Disable profilers for Java.
 * `--no-java-async-profiler-buildids`: Disable embedding of buildid+offset in async-profiler native frames (used when debug symbols are unavailable).
+* `--java-collect-thread-names`: Enable per-sample thread name tracking. When enabled, each stack trace sample records the thread name at sample time, allowing accurate attribution when threads are renamed (e.g., in thread pools).
 
 ### Python profiling options
 * `--no-python`: Alias of `--python-mode disabled`.
@@ -111,6 +112,89 @@ Make sure you are not passing `-s` to the `-ldflags` during your build - `-s` om
     * `smart` - Run both `fp` and `dwarf`, then choose the result with the highest average of stack frames count, per process.
     * `disabled` - Avoids running `perf` at all. See [perf-less mode](#perf-less-mode).
 
+### Hardware event profiling options
+
+gProfiler supports profiling with custom hardware events (PMU events) for generating flamegraphs based on specific hardware performance counters like cache misses, branch mispredictions, etc.
+
+* `--perf-event`: Specify a perf event to use for profiling instead of the default CPU time-based sampling.
+    * **Requires `--mode=cpu`** (the default mode). Not supported with `--mode=allocation` or `--mode=none`.
+    * When this option is used, all language-specific profilers (Java, Python, etc.) are disabled and only `perf` runs. This is because language profilers sample based on OS time, while hardware events sample based on event counts - these are fundamentally different sampling bases and cannot be meaningfully combined.
+    * Supports built-in perf events (e.g., `cache-misses`, `branch-misses`, `instructions`)
+    * Supports hardware cache events (e.g., `L1-dcache-load-misses`, `LLC-load-misses`)
+    * Supports custom PMU events via `--hw-events-file`
+    * Uncore events (prefix `uncore_`) are not supported as they cannot be attributed to specific processes
+
+* `--perf-event-period`: Use period-based sampling instead of frequency-based sampling. This option specifies the number of events between each sample.
+    * Requires `--perf-event` to be specified
+    * Mutually exclusive with `-f/--profiling-frequency`
+    * Example: `--perf-event-period 10000` samples every 10,000 events
+
+* `--hw-events-file`: Path to a JSON file containing custom PMU event definitions. Use this for events not available in `perf list`. See `gprofiler/resources/hw_events_template.json` for the format.
+
+**Examples:**
+
+```bash
+# Profile using cache-misses event with default frequency (11 Hz)
+sudo ./gprofiler --perf-event cache-misses -d 60 -o /tmp
+
+# Profile using cache-misses event with custom frequency (99 Hz)
+sudo ./gprofiler --perf-event cache-misses -f 99 -d 60 -o /tmp
+
+# Profile using cache-misses event with period-based sampling (every 10,000 cache misses)
+sudo ./gprofiler --perf-event cache-misses --perf-event-period 10000 -d 60 -o /tmp
+
+# Profile using a custom event defined in a JSON file
+sudo ./gprofiler --perf-event my-custom-event --hw-events-file /path/to/hw_events.json -d 60 -o /tmp
+```
+
+**Note:** On bare metal systems, hardware events use PEBS (Precise Event-Based Sampling) with `:ppp` modifier for `cycles`/`instructions`, `:pp` for other hardware events. On VMs, a less precise `:p` modifier is used as PEBS support may be limited. Hypervisor detection is logged at startup.
+
+**Custom Events Template:** A template file for custom PMU events is available at `gprofiler/resources/hw_events_template.json`.
+
+### PerfSpect collection options
+
+gProfiler supports collecting hardware metrics using Intel's [PerfSpect](https://github.com/intel/PerfSpect) tool. PerfSpect provides high-level Topdown Microarchitecture Analysis (TMA) metrics and system-level hardware telemetry including CPU utilization, memory bandwidth, cache metrics, and other performance counters.
+
+**Requirements:**
+- **Platform:** Linux x86_64 platforms based on Intel architecture. Limited support on other HW platforms.
+- **External tool:** PerfSpect must be downloaded from https://github.com/intel/PerfSpect and deployed separately. gProfiler does not bundle PerfSpect.
+- **Permissions:** The PerfSpect binary must be executable
+
+**Options:**
+
+* `--enable-hw-metrics-collection`: Enable hardware metrics collection through the PerfSpect tool. **Note:** This flag alone is not sufficient to start collection - you must also provide the path to the PerfSpect binary via `--perfspect-path`. If `--perfspect-path` is not provided, gProfiler will silently skip HW metrics collection without error.
+
+* `--perfspect-path`: Path to the PerfSpect binary executable. Both this option and `--enable-hw-metrics-collection` must be provided to actually collect HW metrics. gProfiler will verify the binary exists before starting collection.
+
+* `--perfspect-duration`: Duration in seconds for PerfSpect data collection (default: 60 seconds). PerfSpect runs once when gProfiler starts (not per profiling cycle). This value should generally match or be less than gProfiler's `-d/--profiling-duration` setting; if gProfiler's duration is shorter, PerfSpect will be terminated early. The per-cycle PerfSpect metrics (see the note below) are only sent while PerfSpect is collecting, so in continuous mode they cover about the first `--perfspect-duration` seconds of each session.
+
+**Dependencies:**
+- Both `--enable-hw-metrics-collection` and `--perfspect-path` must be specified to enable HW metrics collection
+- The PerfSpect binary specified by `--perfspect-path` must exist and be executable
+
+**Examples:**
+
+```bash
+# Download and extract PerfSpect (example for Linux x86_64)
+wget https://github.com/intel/PerfSpect/releases/latest/download/perfspect_linux_x86_64.tar.gz
+tar -xzf perfspect_linux_x86_64.tar.gz
+chmod +x perfspect
+
+# Run gProfiler with PerfSpect hardware metrics collection
+sudo ./gprofiler --enable-hw-metrics-collection --perfspect-path /path/to/perfspect -d 60 -o /tmp
+
+# Run with custom PerfSpect duration (120 seconds)
+sudo ./gprofiler --enable-hw-metrics-collection --perfspect-path /path/to/perfspect --perfspect-duration 120 -d 120 -o /tmp
+
+# Run in continuous mode with PerfSpect and upload to Performance Studio
+sudo ./gprofiler -cu --token="<TOKEN>" --service-name="<SERVICE NAME>" \
+    --enable-hw-metrics-collection --perfspect-path /path/to/perfspect
+```
+
+**Note:** When verbose mode (`-v`) is enabled, gProfiler will also enable PerfSpect's debug output for additional diagnostics. The collected hardware metrics are included in the profile data uploaded to the Performance Studio. While PerfSpect is collecting, gProfiler also sends a few of its metrics with every profiling cycle: CPI (`perfspect.cpi`), CPU frequency (`perfspect.cpu_freq_ghz`) and TMA level 1 (`perfspect.tma.frontend`, `perfspect.tma.backend`, `perfspect.tma.bad_spec`, `perfspect.tma.retiring`). These appear in the **ADDITIONAL** tab of the service graph. They are only sent on Intel CPUs, and TMA metrics aren't available on every Intel CPU.
+
+**Limitation:** If the hardware Performance Monitoring Unit (PMU) is not supported on a virtual instance, HW telemetry collection will not be supported by the PerfSpect tool. This is common on many cloud VM instances where PMU access is restricted or unavailable.
+
 ## Rootless mode
 gProfiler can be run in rootless mode, profiling without root or sudo access with limited functionality by using the `--rootless` argument.
 
@@ -155,12 +239,20 @@ If you still get connection errors, make sure the proxy is indeed used by the pr
 This behavior can be disabled by passing `--dont-send-logs` or the setting environment variable `GPROFILER_DONT_SEND_LOGS=1`.
 
 ### Metrics and metadata collection
-By default, gProfiler agent sends system metrics (CPU and RAM usage) and metadata to the Performance Studio.
+By default, gProfiler agent sends system metrics (CPU and RAM usage, and [PSI](#pressure-stall-information-psi-metrics) where the kernel supports it) and metadata to the Performance Studio.
 The metadata includes system metadata like the kernel version and CPU count, and cloud metadata like the type of the instance you are running on.
 The metrics collection will not be enabled if the `--upload-results`/`-u` flag is not set.
 Otherwise, you can disable metrics and metadata by using the following parameters:
 * Use `--disable-metrics-collection` to disable metrics collection
+* Use `--disable-psi-metrics` to disable collection of Linux pressure stall information (PSI) metrics
 * Use `--disable-metadata-collection` to disable metadata collection
+
+### Pressure stall information (PSI) metrics
+gProfiler collects Linux [pressure stall information](https://docs.kernel.org/accounting/psi.html) (PSI) as part of the system metrics. PSI shows how much of the time tasks were stalled waiting for CPU, memory or I/O, which helps explain slowdowns that CPU usage alone doesn't show.
+For each profiling cycle, gProfiler reports `psi.cpu.some`, `psi.memory.some` and `psi.io.some`: the percentage of wall time in which at least one task was stalled on that resource, rounded to 2 decimal places. These appear in the **ADDITIONAL** tab of the service graph in the Performance Studio.
+* PSI requires Linux 4.20 or later built with `CONFIG_PSI=y`. Some distributions build it but disable it by default; on those, boot with `psi=1` to enable it (see the kernel's [boot parameters documentation](https://docs.kernel.org/admin-guide/kernel-parameters.html)). If PSI isn't available, gProfiler logs this once at startup and continues without PSI metrics.
+* `/proc/pressure` isn't namespaced, so the values are host-wide even when gProfiler runs in a container. No extra mounts are needed.
+* PSI follows the metrics collection settings above: it's only sent with `--upload-results`/`-u`, and it's disabled by either `--disable-metrics-collection` or `--disable-psi-metrics`.
 
 ### Continuous mode
 gProfiler can be run in a continuous mode, profiling periodically, using the `--continuous`/`-c` flag.
@@ -213,7 +305,7 @@ You can generate a systemd service configuration that [runs gProfiler as an exec
 curl -s https://raw.githubusercontent.com/intel/gprofiler/master/deploy/systemd/create_systemd_service.sh | GPROFILER_TOKEN=<TOKEN> GPROFILER_SERVICE=<SERVICE_NAME> bash
 ```
 
-This script generates `granulate-gprofiler.service` in your working directory, and you can go ahead and install it by:
+This script generates `granulate-gprofiler.service` in your working directory, along with `granulate-gprofiler.env` (mode 0600) holding the token and service name, which the unit loads via `EnvironmentFile=` so the credentials don't appear in process command lines or `systemctl show`. Keep both files in place, and you can go ahead and install the service by:
 ```
 systemctl enable $(pwd)/granulate-gprofiler.service
 systemctl start granulate-gprofiler.service
@@ -397,6 +489,8 @@ node when the cluster is provisioned. You will need to provide the token and ser
      - Replace `<TOKEN>` with the token you got from a [self hosted studio](https://localhost:4433/installation) site.
      - Replace `<SERVICE>` with the service name you wish to use.
 
+   The bootstrap action passes `--token` and `--service-name` to gProfiler through environment variables, so they don't appear in the gProfiler process's command line on the cluster nodes. Note that bootstrap action arguments are still visible to anyone who can view the cluster's configuration in EMR (e.g. `aws emr list-bootstrap-actions`), so restrict that access accordingly.
+
    With AWS CLI:
      ```sh
      aws emr create-cluster --name "My cluster" ... --bootstrap-actions Path="s3://<BUCKET>/gprofiler_action.sh",Args="[--token=<TOKEN>,--service-name=<SERVICE>]"
@@ -556,6 +650,7 @@ We recommend going through our [contribution guide](./CONTRIBUTING.md) for more 
 * [async-profiler](https://github.com/jvm-profiling-tools/async-profiler) by [Andrei Pangin](https://github.com/apangin). See [our fork](https://github.com/Granulate/async-profiler).
 * [py-spy](https://github.com/benfred/py-spy) by [Ben Frederickson](https://github.com/benfred). See [our fork](https://github.com/Granulate/py-spy).
 * [bcc](https://github.com/iovisor/bcc) (for PyPerf) by the IO Visor project. See [our fork](https://github.com/Granulate/bcc).
+* [bpf_get_fs_offset](https://github.com/Jongy/bpf_get_fs_offset) and [bpf_get_stack_offset](https://github.com/Jongy/bpf_get_stack_offset) (for PyPerf) by [Yonatan Goldschmidt](https://github.com/Jongy), with kernel 6.9+ support by Ron Sobol. Vendored in `scripts/bpf_get_fs_offset` and `scripts/bpf_get_stack_offset`.
 * [phpspy](https://github.com/adsr/phpspy) by [Adam Saponara](https://github.com/adsr). See [our fork](https://github.com/Granulate/phpspy).
 * [rbspy](https://github.com/rbspy/rbspy) by the rbspy project. See [our fork](https://github.com/Granulate/rbspy).
 * [dotnet-trace](https://github.com/dotnet/diagnostics/tree/main/src/Tools/dotnet-trace)

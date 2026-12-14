@@ -22,7 +22,6 @@ import secrets
 import signal
 from enum import Enum
 from pathlib import Path
-from subprocess import CompletedProcess
 from threading import Event, Lock
 from types import TracebackType
 from typing import Any, Dict, Iterable, List, Optional, Set, Type, TypeVar, Union
@@ -53,7 +52,6 @@ if is_linux():
         get_proc_root_path,
         get_process_nspid,
         resolve_proc_root_links,
-        run_in_ns_wrapper,
         is_root,
     )
     from granulate_utils.linux.oom import get_oom_entry
@@ -71,7 +69,13 @@ from packaging.version import Version
 from psutil import NoSuchProcess, Process
 
 from gprofiler.diagnostics import is_diagnostics
-from gprofiler.exceptions import CalledProcessError, CalledProcessTimeoutError, NoRwExecDirectoryFoundError
+from gprofiler.exceptions import (
+    CalledProcessError,
+    CalledProcessTimeoutError,
+    NoRwExecDirectoryFoundError,
+    ProcessStoppedException,
+    StopEventSetException,
+)
 from gprofiler.gprofiler_types import (
     ProcessToProfileData,
     ProfileData,
@@ -84,6 +88,7 @@ from gprofiler.kernel_messages import get_kernel_messages_provider
 from gprofiler.log import get_logger_adapter
 from gprofiler.metadata import application_identifiers
 from gprofiler.metadata.application_metadata import ApplicationMetadata
+from gprofiler.metadata.versions import get_version_metadata
 from gprofiler.profiler_state import ProfilerState
 from gprofiler.profilers.profiler_base import SpawningProcessProfilerBase
 from gprofiler.profilers.registry import ProfilerArgument, register_profiler
@@ -95,10 +100,11 @@ from gprofiler.utils import (
     remove_prefix,
     resource_path,
     run_process,
+    run_process_as_target,
     touch_path,
     wait_event,
 )
-from gprofiler.utils.fs import is_owned_by_root, is_rw_exec_dir, mkdir_owned_root, safe_copy
+from gprofiler.utils.fs import is_owned_by_root, is_rw_exec_dir, mkdir_owned_root, safe_copy, safe_read_text
 from gprofiler.utils.perf import can_i_use_perf_events
 from gprofiler.utils.process import process_comm, search_proc_maps
 
@@ -358,25 +364,23 @@ def get_java_version(process: Process, stop_event: Event) -> Optional[str]:
     if process_java_path is None:
         return None
 
-    def _run_java_version() -> "CompletedProcess[bytes]":
-        return run_process(
-            [
-                process_java_path,
-                "-version",
-            ],
-            stop_event=stop_event,
-            timeout=_JAVA_VERSION_TIMEOUT,
-            pdeathsigger=False,
-        )
-
     # doesn't work without changing PID NS as well (I'm getting ENOENT for libjli.so)
     # Version is printed to stderr
-    return run_in_ns_wrapper(["pid", "mnt"], _run_java_version, process.pid).stderr.decode().strip()
+    result = run_process_as_target(
+        [process_java_path, "-version"],
+        target_pid=process.pid,
+        target_uid=process.uids().real,
+        target_gid=process.gids().real,
+        stop_event=stop_event,
+        timeout=_JAVA_VERSION_TIMEOUT,
+    )
+    return result.stderr.decode().strip()
 
 
 def get_java_version_logged(process: Process, stop_event: Event) -> Optional[str]:
-    java_version = get_java_version(process, stop_event)
-    logger.debug("java -version output", java_version_output=java_version, pid=process.pid)
+    java_version = get_version_metadata(process, lambda process: get_java_version(process, stop_event), "Java version")
+    if java_version is not None:
+        logger.debug("java -version output", java_version_output=java_version, pid=process.pid)
     return java_version
 
 
@@ -392,7 +396,7 @@ class JavaMetadata(ApplicationMetadata):
         self.java_collect_jvm_flags = java_collect_jvm_flags
 
     def make_application_metadata(self, process: Process) -> Dict[str, Any]:
-        version = get_java_version(process, self._stop_event) or "/java not found"
+        version = get_java_version_logged(process, self._stop_event)
         # libjvm elfid - we care only about libjvm, not about the java exe itself which is a just small program
         # that loads other libs.
         libjvm_elfid = get_mapped_dso_elf_id(process, "/libjvm")
@@ -401,6 +405,8 @@ class JavaMetadata(ApplicationMetadata):
 
         try:
             jvm_flags = self.get_jvm_flags_serialized(process)
+        except (ProcessStoppedException, StopEventSetException):
+            raise
         except Exception as e:
             logger.exception("Failed to collect JVM flags", pid=process.pid)
             jvm_flags = f"error {type(e).__name__}"
@@ -531,6 +537,7 @@ class AsyncProfiledProcess:
         collect_meminfo: bool = True,
         include_method_modifiers: bool = False,
         java_line_numbers: str = "none",
+        collect_thread_names: bool = False,
     ):
         self.process = process
         self._profiler_state = profiler_state
@@ -582,6 +589,7 @@ class AsyncProfiledProcess:
         self._collect_meminfo = collect_meminfo
         self._include_method_modifiers = ",includemm" if include_method_modifiers else ""
         self._include_line_numbers = ",includeln" if java_line_numbers == "line-of-function" else ""
+        self._threads_enabled = ",threads" if collect_thread_names else ""
 
     def _find_rw_exec_dir(self) -> str:
         """
@@ -744,6 +752,7 @@ class AsyncProfiledProcess:
     def _get_start_cmd(self, interval: int, ap_timeout: int) -> List[str]:
         return self._get_base_cmd() + [
             f"start,event={self._mode}"
+            f"{self._threads_enabled}"
             f"{self._get_ap_output_args()}{self._get_interval_arg(interval)},"
             f"log={self._log_path_process}"
             f"{f',fdtransfer={self._fdtransfer_path}' if self._mode == 'cpu' else ''}"
@@ -756,6 +765,7 @@ class AsyncProfiledProcess:
     def _get_stop_cmd(self, with_output: bool) -> List[str]:
         return self._get_base_cmd() + [
             f"stop,log={self._log_path_process},mcache={self._mcache}"
+            f"{self._threads_enabled}"
             f"{self._get_ap_output_args() if with_output else ''}"
             f"{',lib' if self._profiler_state.insert_dso_name else ''}{',meminfolog' if self._collect_meminfo else ''}"
             f"{self._get_extra_ap_args()}"
@@ -765,11 +775,10 @@ class AsyncProfiledProcess:
         if not os.path.exists(self._log_path_host):
             return "(log file doesn't exist)"
 
-        log = Path(self._log_path_host)
-        ap_log = log.read_text()
+        ap_log = safe_read_text(self._log_path_host)
         # clean immediately so we don't mix log messages from multiple invocations.
         # this is also what AP's profiler.sh does.
-        log.unlink()
+        Path(self._log_path_host).unlink()
         self._recreate_log()
         return ap_log
 
@@ -994,6 +1003,15 @@ class AsyncProfiledProcess:
             default="none",
             help="Select if async-profiler should add line numbers to frames",
         ),
+        ProfilerArgument(
+            "--java-collect-thread-names",
+            dest="java_collect_thread_names",
+            action="store_true",
+            default=False,
+            help="Enable per-sample thread name tracking. When enabled, each stack trace sample records "
+            "the thread name at sample time, allowing accurate attribution when threads are renamed "
+            "(e.g., in thread pools). Adds ~256KB memory and periodic thread name polling overhead.",
+        ),
     ],
     supported_profiling_modes=["cpu", "allocation"],
 )
@@ -1041,6 +1059,7 @@ class JavaProfiler(SpawningProcessProfilerBase):
         java_full_hserr: bool,
         java_include_method_modifiers: bool,
         java_line_numbers: str,
+        java_collect_thread_names: bool = False,
         min_duration: int = 0,
     ):
         assert java_mode == "ap", "Java profiler should not be initialized, wrong java_mode value given"
@@ -1086,6 +1105,7 @@ class JavaProfiler(SpawningProcessProfilerBase):
         self._java_full_hserr = java_full_hserr
         self._include_method_modifiers = java_include_method_modifiers
         self._java_line_numbers = java_line_numbers
+        self._collect_thread_names = java_collect_thread_names
 
     def _init_ap_mode(self, profiling_mode: str, ap_mode: str) -> None:
         assert profiling_mode in (
@@ -1216,42 +1236,44 @@ class JavaProfiler(SpawningProcessProfilerBase):
         1. No checks at all - java-extended-version-checks is NOT present in --java-safemode, *and*
            --java-no-version-check is passed. In this mode we'll profile all JVMs.
         2. Default - neither java-extended-version-checks nor --java-no-version-check are passed,
-           this mode is called "simple checks" and we run minimal checks - if profiled process is
-           basenamed "java", we get the JVM version and make sure that for Zing, we attempt profiling
-           only if Zing version is >18, and for HS, only if JDK>6. If process is not basenamed "java" we
-           just profile it.
-        3. Extended - java-extended-version-checks is passed, we only profile processes which are basenamed "java",
-           who pass the criteria enforced by the default mode ("simple checks") and additionally all checks
-           performed by _check_jvm_supported_extended().
+           this mode is called "simple checks" and runs minimal compatibility checks when the JVM version
+           is available. If the version cannot be determined, profiling proceeds.
+        3. Extended - java-extended-version-checks is passed. The JVM version must be available and it
+           must pass both the simple checks and _check_jvm_supported_extended().
         """
-        if JavaSafemodeOptions.JAVA_EXTENDED_VERSION_CHECKS in self._java_safemode:
-            if java_version_output is None:  # we don't get the java version if we cannot find matching java binary
+        extended_checks = JavaSafemodeOptions.JAVA_EXTENDED_VERSION_CHECKS in self._java_safemode
+        if not (self._simple_version_check or extended_checks):
+            return True
+
+        jvm_version = None
+        if java_version_output is not None:
+            try:
+                jvm_version = parse_jvm_version(java_version_output)
+            except Exception:
+                logger.warning("Failed to parse Java version", pid=process.pid, exc_info=True)
+
+        if java_version_output is None or jvm_version is None:
+            if extended_checks:
                 logger.warning(
-                    "Couldn't get Java version for non-java basenamed process, skipping... (disable "
+                    "Couldn't determine Java version, skipping... (disable "
                     f"--java-safemode={JavaSafemodeOptions.JAVA_EXTENDED_VERSION_CHECKS} to profile it anyway)",
                     pid=process.pid,
                     exe=exe,
                 )
-                return False
+            return not extended_checks
 
-            jvm_version = parse_jvm_version(java_version_output)
-            if not self._check_jvm_supported_simple(process, java_version_output, jvm_version):
-                return False
+        if not self._check_jvm_supported_simple(process, java_version_output, jvm_version):
+            return False
 
-            if not self._check_jvm_supported_extended(jvm_version):
-                logger.warning(
-                    "Process running unsupported Java version, skipping..."
-                    f" (disable --java-safemode={JavaSafemodeOptions.JAVA_EXTENDED_VERSION_CHECKS}"
-                    " to profile it anyway)",
-                    pid=process.pid,
-                    java_version_output=java_version_output,
-                )
-                return False
-        else:
-            if self._simple_version_check and java_version_output is not None:
-                jvm_version = parse_jvm_version(java_version_output)
-                if not self._check_jvm_supported_simple(process, java_version_output, jvm_version):
-                    return False
+        if extended_checks and not self._check_jvm_supported_extended(jvm_version):
+            logger.warning(
+                "Process running unsupported Java version, skipping..."
+                f" (disable --java-safemode={JavaSafemodeOptions.JAVA_EXTENDED_VERSION_CHECKS}"
+                " to profile it anyway)",
+                pid=process.pid,
+                java_version_output=java_version_output,
+            )
+            return False
 
         return True
 
@@ -1333,6 +1355,7 @@ class JavaProfiler(SpawningProcessProfilerBase):
             self._report_meminfo,
             self._include_method_modifiers,
             self._java_line_numbers,
+            self._collect_thread_names,
         ) as ap_proc:
             stackcollapse = self._profile_ap_process(ap_proc, comm, duration)
 

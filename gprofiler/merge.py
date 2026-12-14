@@ -56,6 +56,7 @@ def _make_profile_metadata(
     metadata: ProfileMetadata,
     metrics: Metrics,
     hwmetrics: Optional[HWMetrics],
+    flamegraph_html: Optional[str],
     application_metadata: Optional[List[Optional[Dict]]],
     application_metadata_enabled: bool,
 ) -> str:
@@ -71,13 +72,29 @@ def _make_profile_metadata(
         "containers": container_names,
         "container_names_enabled": enabled,
         "metadata": metadata,
-        "metrics": metrics.__dict__,
+        "metrics": {"cpu_avg": metrics.cpu_avg, "mem_avg": metrics.mem_avg},
+        "ext_metrics": metrics.ext,
         "application_metadata": application_metadata,
         "application_metadata_enabled": application_metadata_enabled,
         "profiling_mode": metadata["profiling_mode"],
         "hwmetrics": hwmetrics.metrics_data if hwmetrics is not None else None,
         "htmlblob": hwmetrics.metrics_html if hwmetrics is not None else None,
+        "flamegraph_html": flamegraph_html,
     }
+
+    # Add sampling event information if present in metadata
+    if "sampling_event" in metadata:
+        profile_metadata["sampling_event"] = metadata["sampling_event"]
+        profile_metadata["sampling_mode"] = metadata.get("sampling_mode", "frequency")
+
+        if metadata.get("sampling_mode") == "period":
+            profile_metadata["sampling_period"] = metadata.get("sampling_period")
+        else:
+            profile_metadata["sampling_frequency"] = metadata.get("sampling_frequency")
+
+        if "precise_modifier" in metadata:
+            profile_metadata["precise_modifier"] = metadata["precise_modifier"]
+
     return "# " + json.dumps(profile_metadata)
 
 
@@ -209,6 +226,7 @@ def concatenate_profiles(
     metadata: ProfileMetadata,
     metrics: Metrics,
     hwmetrics: Optional[HWMetrics],
+    flamegraph_html: Optional[str] = None,
     external_app_metadata: PidToAppMetadata,
 ) -> str:
     """
@@ -238,6 +256,7 @@ def concatenate_profiles(
             metadata,
             metrics,
             hwmetrics,
+            flamegraph_html,
             application_metadata,
             enrichment_options.application_metadata,
         ),
@@ -254,6 +273,7 @@ def merge_profiles(
     metadata: ProfileMetadata,
     metrics: Metrics,
     hwmetrics: Optional[HWMetrics],
+    flamegraph_html: Optional[str] = None,
     external_app_metadata: PidToAppMetadata,
 ) -> str:
     # merge process profiles into the global perf results.
@@ -306,5 +326,6 @@ def merge_profiles(
         metadata=metadata,
         metrics=metrics,
         hwmetrics=hwmetrics,
+        flamegraph_html=flamegraph_html,
         external_app_metadata=external_app_metadata,
     )

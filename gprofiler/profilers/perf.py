@@ -37,9 +37,10 @@ from gprofiler.gprofiler_types import (
 from gprofiler.log import get_logger_adapter
 from gprofiler.metadata import ProfileMetadata, application_identifiers
 from gprofiler.metadata.application_metadata import ApplicationMetadata
+from gprofiler.metadata.versions import get_version_metadata
 from gprofiler.profiler_state import ProfilerState
 from gprofiler.profilers.node import clean_up_node_maps, generate_map_for_node_processes, get_node_processes
-from gprofiler.profilers.profiler_base import ProfilerBase
+from gprofiler.profilers.profiler_base import SystemProfilerBase
 from gprofiler.profilers.registry import ProfilerArgument, register_profiler
 from gprofiler.utils.perf import discover_appropriate_perf_event, parse_perf_script_from_iterator, valid_perf_pid
 from gprofiler.utils.perf_process import PerfProcess
@@ -125,12 +126,36 @@ def add_highest_avg_depth_stacks_per_process(
             action="store_false",
             dest="perf_memory_restart",
         ),
+        ProfilerArgument(
+            "--perf-use-cgroups",
+            help="Use cgroup-based profiling instead of PID-based profiling for better reliability. "
+            "Profiles the top N cgroups by resource usage, avoiding crashes from invalid PIDs.",
+            action="store_true",
+            default=False,
+            dest="perf_use_cgroups",
+        ),
+        ProfilerArgument(
+            "--perf-max-cgroups",
+            help="Maximum number of cgroups to profile when using --perf-use-cgroups. Default: %(default)s",
+            type=int,
+            default=50,
+            dest="perf_max_cgroups",
+        ),
+        ProfilerArgument(
+            "--perf-max-docker-containers",
+            help="Maximum number of individual Docker containers to profile instead of the broad 'docker' cgroup. "
+            "When set, profiles the top N highest-resource individual containers rather than all containers together. "
+            "Set to 0 to use the broad 'docker' cgroup (default behavior). Default: %(default)s",
+            type=int,
+            default=0,
+            dest="perf_max_docker_containers",
+        ),
     ],
     disablement_help="Disable the global perf of processes,"
     " and instead only concatenate runtime-specific profilers results",
     supported_profiling_modes=["cpu"],
 )
-class SystemProfiler(ProfilerBase):
+class SystemProfiler(SystemProfilerBase):
     """
     We are running 2 perfs in parallel - one with DWARF and one with FP, and then we merge their results.
     This improves the results from software that is compiled without frame pointers,
@@ -148,7 +173,13 @@ class SystemProfiler(ProfilerBase):
         perf_inject: bool,
         perf_node_attach: bool,
         perf_memory_restart: bool,
+        perf_use_cgroups: bool = False,
+        perf_max_cgroups: int = 50,
+        perf_max_docker_containers: int = 0,
         min_duration: int = 0,
+        custom_event_name: Optional[str] = None,
+        custom_event_args: Optional[List[str]] = None,
+        perf_period: Optional[int] = None,
     ):
         super().__init__(frequency, duration, profiler_state, min_duration)
         self._perfs: List[PerfProcess] = []
@@ -159,20 +190,41 @@ class SystemProfiler(ProfilerBase):
         self._node_processes: List[Process] = []
         self._node_processes_attached: List[Process] = []
         self._perf_memory_restart = perf_memory_restart
+        self._perf_mode = perf_mode
+        self._perf_dwarf_stack_size = perf_dwarf_stack_size
+        self._perf_inject = perf_inject
+        self._perf_use_cgroups = perf_use_cgroups
+        self._perf_max_cgroups = perf_max_cgroups
+        self._perf_max_docker_containers = perf_max_docker_containers
+        self._custom_event_name = custom_event_name
+        self._custom_event_args = custom_event_args
+        self._perf_period = perf_period
+        self._frequency = frequency
         switch_timeout_s = duration * 3  # allow gprofiler to be delayed up to 3 intervals before timing out.
         extra_args = []
-        try:
-            # We want to be certain that `perf record` will collect samples.
-            discovered_perf_event = discover_appropriate_perf_event(
-                Path(self._profiler_state.storage_dir),
-                self._profiler_state.stop_event,
-                self._profiler_state.processes_to_profile,
-            )
-            logger.debug("Discovered perf event", discovered_perf_event=discovered_perf_event.name)
-            extra_args.extend(discovered_perf_event.perf_extra_args())
-        except PerfNoSupportedEvent:
-            logger.critical("Failed to determine perf event to use")
-            raise
+
+        # When custom event is specified, use it directly and skip discovery
+        if custom_event_name and custom_event_args:
+            logger.info(f"Using custom perf event: {custom_event_name}")
+            extra_args.extend(custom_event_args)
+            # Force FP mode for custom events (no DWARF/smart)
+            perf_mode = "fp"
+        else:
+            try:
+                # We want to be certain that `perf record` will collect samples.
+                discovered_perf_event = discover_appropriate_perf_event(
+                    Path(self._profiler_state.storage_dir),
+                    self._profiler_state.stop_event,
+                    self._profiler_state.processes_to_profile,
+                )
+                logger.debug("Discovered perf event", discovered_perf_event=discovered_perf_event.name)
+                extra_args.extend(discovered_perf_event.perf_extra_args())
+            except PerfNoSupportedEvent:
+                logger.critical("Failed to determine perf event to use")
+                raise
+
+        # Determine if we should use period-based sampling
+        use_period = perf_period is not None
 
         if perf_mode in ("fp", "smart"):
             self._perf_fp: Optional[PerfProcess] = PerfProcess(
@@ -184,6 +236,12 @@ class SystemProfiler(ProfilerBase):
                 extra_args=extra_args,
                 processes_to_profile=self._profiler_state.processes_to_profile,
                 switch_timeout_s=switch_timeout_s,
+                use_cgroups=self._perf_use_cgroups,
+                max_cgroups=self._perf_max_cgroups,
+                max_docker_containers=self._perf_max_docker_containers,
+                custom_event_name=custom_event_name,
+                use_period=use_period,
+                period_value=perf_period,
             )
             self._perfs.append(self._perf_fp)
         else:
@@ -200,6 +258,12 @@ class SystemProfiler(ProfilerBase):
                 extra_args=extra_args,
                 processes_to_profile=self._profiler_state.processes_to_profile,
                 switch_timeout_s=switch_timeout_s,
+                use_cgroups=self._perf_use_cgroups,
+                max_cgroups=self._perf_max_cgroups,
+                max_docker_containers=self._perf_max_docker_containers,
+                custom_event_name=custom_event_name,
+                use_period=use_period,
+                period_value=perf_period,
             )
             self._perfs.append(self._perf_dwarf)
         else:
@@ -351,11 +415,11 @@ class PerfMetadata(ApplicationMetadata):
 
 class GolangPerfMetadata(PerfMetadata):
     def relevant_for_process(self, process: Process) -> bool:
-        return is_golang_process(process)
+        return bool(is_golang_process(process))
 
     def make_application_metadata(self, process: Process) -> Dict[str, Any]:
         metadata = {
-            "golang_version": get_process_golang_version(process),
+            "golang_version": get_version_metadata(process, get_process_golang_version, "Go version"),
             "stripped": elf_is_stripped(f"/proc/{process.pid}/exe"),
         }
         self.add_exe_metadata(process, metadata)
@@ -365,10 +429,10 @@ class GolangPerfMetadata(PerfMetadata):
 
 class NodePerfMetadata(PerfMetadata):
     def relevant_for_process(self, process: Process) -> bool:
-        return is_node_process(process)
+        return bool(is_node_process(process))
 
     def make_application_metadata(self, process: Process) -> Dict[str, Any]:
-        metadata = {"node_version": self.get_exe_version_cached(process)}
+        metadata = {"node_version": get_version_metadata(process, self.get_exe_version_cached, "Node.js version")}
         self.add_exe_metadata(process, metadata)
         metadata.update(super().make_application_metadata(process))
         return metadata

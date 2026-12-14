@@ -111,6 +111,8 @@ def profiler_state(tmp_path: Path, insert_dso_name: bool) -> ProfilerState:
         container_names_client=ContainerNamesClient(),
         processes_to_profile=None,
         storage_dir=str(tmp_path),
+        max_processes_per_profiler=0,
+        max_system_processes_for_system_profilers=0,
     )
 
 
@@ -147,9 +149,22 @@ def dotnet_command_line(path: Path) -> List[str]:
     class_path = path / "dotnet" / "Fibonacci"
     class_path.mkdir(parents=True)
     make_path_world_accessible(class_path)
-    subprocess.run(["cp", str(CONTAINERS_DIRECTORY / "dotnet/Fibonacci.cs"), class_path])
-    subprocess.run(["dotnet", "new", "console", "--force"], cwd=class_path)
-    subprocess.run(["rm", "Program.cs"], cwd=class_path)
+
+    # Copy the Fibonacci.cs source file
+    subprocess.run(
+        ["cp", str(CONTAINERS_DIRECTORY / "dotnet/Fibonacci.cs"), str(class_path / "Fibonacci.cs")], check=True
+    )
+
+    # Create a minimal .csproj file - SDK auto-discovers .cs files in project directory
+    csproj_content = """<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+  </PropertyGroup>
+</Project>
+"""
+    (class_path / "Fibonacci.csproj").write_text(csproj_content)
+
     subprocess.run(
         [
             "dotnet",
@@ -162,6 +177,7 @@ def dotnet_command_line(path: Path) -> List[str]:
             "-p:UseSharedCompilation=false",
         ],
         cwd=class_path,
+        check=True,
     )
     return ["dotnet", str(class_path / "Fibonacci.dll"), "--project", str(class_path)]
 
