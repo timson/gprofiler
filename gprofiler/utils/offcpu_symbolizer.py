@@ -27,16 +27,23 @@ import bisect
 import functools
 import os
 import struct
-from collections import Counter, defaultdict
+import threading
+from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from granulate_utils.linux.ns import get_process_nspid
 
 from gprofiler.gprofiler_types import ProcessToStackSampleCounters
 from gprofiler.log import get_logger_adapter
 from gprofiler.utils.demangle import demangle_symbol
-from gprofiler.utils.go_symbols import parse_gopclntab
+from gprofiler.utils.go_symbols import (
+    GoPclntabIndex,
+    _read_cstring_at,
+    parse_gopclntab,
+    parse_gopclntab_header,
+    resolve_gopclntab_from_file,
+)
 
 logger = get_logger_adapter(__name__)
 
@@ -52,7 +59,22 @@ _SHT_SYMTAB = 2
 _SHT_DYNSYM = 11
 _STT_FUNC = 2
 _STT_GNU_IFUNC = 10
-_MAX_SYMTAB_BYTES = 128 * 1024 * 1024
+_MAX_SYMTAB_BYTES = 256 * 1024 * 1024
+_SYMTAB_STREAM_CHUNK_BYTES = 1024 * 1024
+_ELF_VADDR_CACHE_MAX_ENTRIES = 65_536
+
+
+@dataclass(frozen=True)
+class ElfBinaryIndex:
+    """Compact ELF64 section metadata (~200 bytes) for streaming/seek symbol resolution."""
+
+    endian: str
+    is_pie: bool
+    exec_vaddr_minus_offset: int
+    # Ordered with .symtab before .dynsym:
+    # (sh_offset, sh_size, sh_entsize, str_off, str_size, is_symtab)
+    sym_sections: Tuple[Tuple[int, int, int, int, int, bool], ...]
+    gopclntab: Optional[GoPclntabIndex]
 
 
 @dataclass(frozen=True)
@@ -290,9 +312,251 @@ def parse_elf64_symbols(file_path: str) -> Optional[ElfSymbolTable]:
         return None
 
 
+_ELF_VADDR_CACHE_LOCK = threading.Lock()
+_ELF_VADDR_CACHE: "OrderedDict[Tuple[int, int, int, int], Optional[str]]" = OrderedDict()
+
+
+def _elf_vaddr_cache_get(key: Tuple[int, int, int, int]) -> Tuple[bool, Optional[str]]:
+    with _ELF_VADDR_CACHE_LOCK:
+        if key in _ELF_VADDR_CACHE:
+            _ELF_VADDR_CACHE.move_to_end(key)
+            return True, _ELF_VADDR_CACHE[key]
+    return False, None
+
+
+def _elf_vaddr_cache_set(key: Tuple[int, int, int, int], value: Optional[str]) -> None:
+    with _ELF_VADDR_CACHE_LOCK:
+        _ELF_VADDR_CACHE[key] = value
+        _ELF_VADDR_CACHE.move_to_end(key)
+        while len(_ELF_VADDR_CACHE) > _ELF_VADDR_CACHE_MAX_ENTRIES:
+            _ELF_VADDR_CACHE.popitem(last=False)
+
+
+def parse_elf64_index(file_path: str) -> Optional[ElfBinaryIndex]:
+    """
+    Parse ONLY the ELF64 header, program headers, section headers, and optional `.gopclntab`
+    header (~few KB) into a tiny `ElfBinaryIndex` without loading `.symtab`/`.strtab`/`.gopclntab`.
+    """
+    try:
+        with open(file_path, "rb") as f:
+            ehdr = f.read(64)
+            if len(ehdr) < 64 or ehdr[:4] != _ELF_MAGIC:
+                return None
+            if ehdr[4] != _ELFCLASS64 or ehdr[5] not in (_ELFDATA2LSB, _ELFDATA2MSB):
+                return None
+
+            endian = "<" if ehdr[5] == _ELFDATA2LSB else ">"
+            e_type = struct.unpack_from(f"{endian}H", ehdr, 16)[0]
+            if e_type not in (_ET_EXEC, _ET_DYN):
+                return None
+
+            e_phoff, e_shoff = struct.unpack_from(f"{endian}QQ", ehdr, 32)
+            e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(f"{endian}HHHHH", ehdr, 54)
+
+            exec_vaddr_minus_offset = 0
+            if e_phoff > 0 and e_phnum > 0 and e_phentsize >= 56:
+                f.seek(e_phoff)
+                ph_table = f.read(e_phentsize * e_phnum)
+                for i in range(e_phnum):
+                    base = i * e_phentsize
+                    if base + 56 > len(ph_table):
+                        break
+                    p_type, p_flags, p_offset, p_vaddr = struct.unpack_from(f"{endian}IIQQ", ph_table, base)
+                    if p_type == _PT_LOAD and (p_flags & _PF_X):
+                        exec_vaddr_minus_offset = p_vaddr - p_offset
+                        break
+
+            if e_shoff == 0 or e_shnum == 0 or e_shentsize < 64 or e_shstrndx >= e_shnum:
+                return None
+
+            f.seek(e_shoff)
+            sh_table = f.read(e_shentsize * e_shnum)
+            if len(sh_table) < e_shentsize * e_shnum:
+                return None
+
+            shstr_base = e_shstrndx * e_shentsize
+            shstr_off, shstr_size = struct.unpack_from(f"{endian}QQ", sh_table, shstr_base + 24)
+            if shstr_size > 16 * 1024 * 1024:
+                return None
+            f.seek(shstr_off)
+            shstrtab = f.read(shstr_size)
+
+            symtab_secs: List[Tuple[int, int, int, int, int, bool]] = []
+            dynsym_secs: List[Tuple[int, int, int, int, int, bool]] = []
+            text_vaddr = 0
+            text_file_offset = 0
+            pcln_off = 0
+            pcln_size = 0
+
+            for i in range(e_shnum):
+                base = i * e_shentsize
+                sh_name, sh_type = struct.unpack_from(f"{endian}II", sh_table, base)
+                sh_addr, sh_offset, sh_size = struct.unpack_from(f"{endian}QQQ", sh_table, base + 16)
+                sh_link = struct.unpack_from(f"{endian}I", sh_table, base + 40)[0]
+                sh_entsize = struct.unpack_from(f"{endian}Q", sh_table, base + 56)[0]
+
+                if sh_type in (_SHT_SYMTAB, _SHT_DYNSYM) and sh_entsize >= 24 and 0 < sh_size <= _MAX_SYMTAB_BYTES:
+                    if sh_link < e_shnum:
+                        str_base = sh_link * e_shentsize
+                        str_off, str_size = struct.unpack_from(f"{endian}QQ", sh_table, str_base + 24)
+                        if str_size > 0:
+                            is_symtab = sh_type == _SHT_SYMTAB
+                            sec = (sh_offset, sh_size, sh_entsize, str_off, str_size, is_symtab)
+                            if is_symtab:
+                                symtab_secs.append(sec)
+                            else:
+                                dynsym_secs.append(sec)
+
+                if sh_name < len(shstrtab):
+                    nul = shstrtab.find(b"\x00", sh_name)
+                    sec_name = shstrtab[sh_name:nul] if nul != -1 else shstrtab[sh_name:]
+                    if sec_name == b".text":
+                        text_vaddr = sh_addr
+                        text_file_offset = sh_offset
+                    elif sec_name == b".gopclntab":
+                        pcln_off = sh_offset
+                        pcln_size = sh_size
+
+            gopclntab: Optional[GoPclntabIndex] = None
+            if pcln_size >= 64:
+                f.seek(pcln_off)
+                header = f.read(min(128, pcln_size))
+                gopclntab = parse_gopclntab_header(
+                    header,
+                    pcln_off,
+                    pcln_size,
+                    is_pie=(e_type == _ET_DYN),
+                    text_vaddr=text_vaddr,
+                    text_file_offset=text_file_offset,
+                )
+
+            ordered_secs = tuple(symtab_secs + dynsym_secs)
+            if not ordered_secs and gopclntab is None:
+                return None
+
+            return ElfBinaryIndex(
+                endian=endian,
+                is_pie=(e_type == _ET_DYN),
+                exec_vaddr_minus_offset=exec_vaddr_minus_offset,
+                sym_sections=ordered_secs,
+                gopclntab=gopclntab,
+            )
+    except OSError:
+        return None
+
+
+def batch_resolve_elf64_symbols(
+    file_path: str,
+    index: ElfBinaryIndex,
+    targets: Sequence[int],
+) -> Dict[int, Optional[str]]:
+    """
+    Resolve a batch of ELF virtual addresses in a single low-memory streaming pass (~1 MiB peak RAM):
+    - Streams `.symtab` / `.dynsym` in 1 MiB chunks without loading `.strtab` into RAM
+    - Reads only the individual NUL-terminated strings for matched addresses
+    - Falls back to O(log N) seek-based binary search in `.gopclntab` for any remaining unresolved targets
+    """
+    sorted_targets = sorted(set(targets))
+    results: Dict[int, Optional[str]] = {t: None for t in sorted_targets}
+    if not sorted_targets:
+        return results
+
+    n_targets = len(sorted_targets)
+    min_t = sorted_targets[0]
+    max_t = sorted_targets[-1]
+
+    # Per-target best exact match: (priority: 1=.symtab 0=.dynsym, size, str_off, str_size, st_name)
+    exact_matches: List[Optional[Tuple[int, int, int, int, int]]] = [None] * n_targets
+    # Per-target best unsized match: (priority, st_value, str_off, str_size, st_name)
+    unsized_matches: List[Optional[Tuple[int, int, int, int, int]]] = [None] * n_targets
+    sym_fmt = f"{index.endian}IBBHQQ"
+    exact_symtab_count = 0
+
+    try:
+        with open(file_path, "rb") as f:
+            for sh_offset, sh_size, sh_entsize, str_off, str_size, is_symtab in index.sym_sections:
+                if not is_symtab and exact_symtab_count == n_targets:
+                    break
+                priority = 1 if is_symtab else 0
+                chunk_bytes = max(sh_entsize, (_SYMTAB_STREAM_CHUNK_BYTES // sh_entsize) * sh_entsize)
+                remaining = sh_size
+                f.seek(sh_offset)
+
+                while remaining >= sh_entsize:
+                    to_read = min(chunk_bytes, remaining)
+                    to_read -= to_read % sh_entsize
+                    chunk = f.read(to_read)
+                    if len(chunk) < sh_entsize:
+                        break
+                    usable = len(chunk) - (len(chunk) % sh_entsize)
+                    remaining -= len(chunk)
+
+                    if sh_entsize == 24:
+                        sym_iter = struct.iter_unpack(sym_fmt, chunk[:usable])
+                    else:
+                        sym_iter = (struct.unpack_from(sym_fmt, chunk, off) for off in range(0, usable, sh_entsize))
+
+                    for st_name, st_info, _st_other, _st_shndx, st_value, st_size in sym_iter:
+                        if st_value == 0 or st_value > max_t:
+                            continue
+                        sym_type = st_info & 0x0F
+                        if sym_type != _STT_FUNC and sym_type != _STT_GNU_IFUNC:
+                            continue
+                        if st_name >= str_size:
+                            continue
+
+                        if st_size > 0:
+                            end = st_value + st_size
+                            if end <= min_t:
+                                continue
+                            pos = bisect.bisect_left(sorted_targets, st_value)
+                            while pos < n_targets and sorted_targets[pos] < end:
+                                cur = exact_matches[pos]
+                                if cur is None or priority > cur[0] or (priority == cur[0] and st_size < cur[1]):
+                                    if is_symtab and (cur is None or cur[0] == 0):
+                                        exact_symtab_count += 1
+                                    exact_matches[pos] = (priority, st_size, str_off, str_size, st_name)
+                                pos += 1
+                        else:
+                            if st_value + 65536 <= min_t:
+                                continue
+                            pos = bisect.bisect_left(sorted_targets, st_value)
+                            while pos < n_targets and sorted_targets[pos] - st_value < 65536:
+                                cur_u = unsized_matches[pos]
+                                if (
+                                    cur_u is None
+                                    or priority > cur_u[0]
+                                    or (priority == cur_u[0] and st_value > cur_u[1])
+                                ):
+                                    unsized_matches[pos] = (priority, st_value, str_off, str_size, st_name)
+                                pos += 1
+
+            # Read only the matched symbol strings from `.strtab` / `.dynstr`.
+            unresolved: List[int] = []
+            for pos, target in enumerate(sorted_targets):
+                match = exact_matches[pos] or unsized_matches[pos]
+                if match is not None:
+                    _, _, str_off, str_size, st_name = match
+                    name = _read_cstring_at(f, str_off + st_name, str_off + str_size)
+                    if name is not None:
+                        results[target] = name
+                        continue
+                unresolved.append(target)
+
+            if unresolved and index.gopclntab is not None:
+                go_resolved = resolve_gopclntab_from_file(f, index.gopclntab, unresolved)
+                for target, name in go_resolved.items():
+                    if name is not None:
+                        results[target] = name
+    except OSError:
+        pass
+
+    return results
+
+
 @functools.lru_cache(maxsize=256)
-def _load_elf_symbols_cached(dev: int, ino: int, mtime_ns: int, host_path: str) -> Optional[ElfSymbolTable]:
-    return parse_elf64_symbols(host_path)
+def _load_elf_index_cached(dev: int, ino: int, mtime_ns: int, host_path: str) -> Optional[ElfBinaryIndex]:
+    return parse_elf64_index(host_path)
 
 
 def parse_proc_maps_text(text: str) -> List[AddressMapEntry]:
@@ -344,13 +608,16 @@ def parse_perf_map_text(text: str) -> Tuple[Tuple[int, ...], Tuple[int, ...], Tu
 
 
 class OffCpuSymbolizer:
-    """Per-snapshot symbolizer for off-CPU kernel and user stacks."""
+    """Per-snapshot low-memory symbolizer for off-CPU kernel and user stacks."""
 
     def __init__(self, kernel_symbolizer: Optional[KernelSymbolizer] = None) -> None:
         self._kernel = kernel_symbolizer if kernel_symbolizer is not None else KernelSymbolizer.from_proc()
         self._pid_maps: Dict[int, Tuple[List[int], List[AddressMapEntry]]] = {}
         self._pid_perf_maps: Dict[int, Optional[Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[str, ...]]]] = {}
+        # Optional pre-populated in-memory symbol tables (used by unit tests).
         self._dso_symtabs: Dict[Tuple[int, str], Optional[ElfSymbolTable]] = {}
+        # On-demand compact binary indices: (pid, dso_path) -> (dev, ino, mtime_ns, host_path, ElfBinaryIndex)
+        self._dso_indices: Dict[Tuple[int, str], Optional[Tuple[int, int, int, str, ElfBinaryIndex]]] = {}
 
     def _get_proc_maps(self, pid: int) -> Tuple[List[int], List[AddressMapEntry]]:
         if pid in self._pid_maps:
@@ -400,12 +667,12 @@ class OffCpuSymbolizer:
             return sym
         return None
 
-    def _get_dso_symtab(self, pid: int, dso_path: str) -> Optional[ElfSymbolTable]:
+    def _get_dso_index(self, pid: int, dso_path: str) -> Optional[Tuple[int, int, int, str, ElfBinaryIndex]]:
         cache_key = (pid, dso_path)
-        if cache_key in self._dso_symtabs:
-            return self._dso_symtabs[cache_key]
+        if cache_key in self._dso_indices:
+            return self._dso_indices[cache_key]
 
-        symtab: Optional[ElfSymbolTable] = None
+        resolved: Optional[Tuple[int, int, int, str, ElfBinaryIndex]] = None
         clean_path = dso_path[: -len(" (deleted)")] if dso_path.endswith(" (deleted)") else dso_path
         if clean_path.startswith("/"):
             candidates = [f"/proc/{pid}/root{clean_path}", clean_path]
@@ -421,13 +688,52 @@ class OffCpuSymbolizer:
             for host_path in candidates:
                 try:
                     st = os.stat(host_path)
-                    symtab = _load_elf_symbols_cached(st.st_dev, st.st_ino, st.st_mtime_ns, host_path)
+                    index = _load_elf_index_cached(st.st_dev, st.st_ino, st.st_mtime_ns, host_path)
+                    if index is not None:
+                        resolved = (st.st_dev, st.st_ino, st.st_mtime_ns, host_path, index)
                     break
                 except OSError:
                     continue
 
-        self._dso_symtabs[cache_key] = symtab
-        return symtab
+        self._dso_indices[cache_key] = resolved
+        return resolved
+
+    @staticmethod
+    def _compute_elf_vaddr(ip: int, mapping: AddressMapEntry, is_pie: bool, exec_vaddr_minus_offset: int) -> int:
+        if is_pie:
+            return (ip - mapping.start) + mapping.file_offset + exec_vaddr_minus_offset
+        return ip
+
+    def prefetch_user_ips(self, pid_ips: Iterable[Tuple[int, int]]) -> None:
+        """
+        Batch-resolve all cache-missing `(pid, ip)` pairs per DSO in a single streaming pass per binary,
+        avoiding redundant scans and keeping peak memory around ~1 MiB per binary.
+        """
+        pending: Dict[Tuple[int, int, int, str, ElfBinaryIndex], Set[int]] = defaultdict(set)
+        for pid, ip in pid_ips:
+            starts, entries = self._get_proc_maps(pid)
+            idx = bisect.bisect_right(starts, ip) - 1
+            if idx < 0 or ip >= entries[idx].end:
+                continue
+            mapping = entries[idx]
+            dso = mapping.path
+            if not dso or (dso.startswith("[") and dso.endswith("]")):
+                continue
+            if (pid, dso) in self._dso_symtabs:
+                continue
+            dso_info = self._get_dso_index(pid, dso)
+            if dso_info is None:
+                continue
+            dev, ino, mtime_ns, _host_path, index = dso_info
+            elf_vaddr = self._compute_elf_vaddr(ip, mapping, index.is_pie, index.exec_vaddr_minus_offset)
+            hit, _ = _elf_vaddr_cache_get((dev, ino, mtime_ns, elf_vaddr))
+            if not hit:
+                pending[dso_info].add(elf_vaddr)
+
+        for (dev, ino, mtime_ns, host_path, index), vaddrs in pending.items():
+            resolved = batch_resolve_elf64_symbols(host_path, index, sorted(vaddrs))
+            for elf_vaddr, name in resolved.items():
+                _elf_vaddr_cache_set((dev, ino, mtime_ns, elf_vaddr), name)
 
     def resolve_user_ip(self, pid: int, ip: int, insert_dso_name: bool = False) -> str:
         starts, entries = self._get_proc_maps(pid)
@@ -449,15 +755,24 @@ class OffCpuSymbolizer:
         if dso.startswith("[") and dso.endswith("]"):
             return f"({dso[1:-1]})"
 
-        symtab = self._get_dso_symtab(pid, dso)
         sym: Optional[str] = None
-        if symtab is not None:
-            if symtab.is_pie:
-                # file_offset_of_ip = (ip - mapping.start) + mapping.file_offset
-                elf_vaddr = (ip - mapping.start) + mapping.file_offset + symtab.exec_vaddr_minus_offset
-            else:
-                elf_vaddr = ip
-            sym = symtab.lookup(elf_vaddr)
+        if (pid, dso) in self._dso_symtabs:
+            symtab = self._dso_symtabs[(pid, dso)]
+            if symtab is not None:
+                elf_vaddr = self._compute_elf_vaddr(ip, mapping, symtab.is_pie, symtab.exec_vaddr_minus_offset)
+                sym = symtab.lookup(elf_vaddr)
+        else:
+            dso_info = self._get_dso_index(pid, dso)
+            if dso_info is not None:
+                dev, ino, mtime_ns, host_path, index = dso_info
+                elf_vaddr = self._compute_elf_vaddr(ip, mapping, index.is_pie, index.exec_vaddr_minus_offset)
+                cache_key = (dev, ino, mtime_ns, elf_vaddr)
+                hit, cached_sym = _elf_vaddr_cache_get(cache_key)
+                if hit:
+                    sym = cached_sym
+                else:
+                    sym = batch_resolve_elf64_symbols(host_path, index, (elf_vaddr,)).get(elf_vaddr)
+                    _elf_vaddr_cache_set(cache_key, sym)
 
         if sym is None:
             return f"({dso})"
@@ -484,6 +799,9 @@ def parse_offcpu_dump(
     sym = symbolizer if symbolizer is not None else OffCpuSymbolizer()
     pid_to_stacks: ProcessToStackSampleCounters = defaultdict(Counter)
 
+    rows: List[Tuple[int, str, int, Tuple[int, ...], Tuple[int, ...]]] = []
+    unique_pid_user_ips: Set[Tuple[int, int]] = set()
+
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
@@ -502,20 +820,33 @@ def parse_offcpu_dump(
             continue
 
         user_ips_str, kernel_ips_str = parts[3], parts[4]
-        frames: List[str] = [comm]
-
-        # BPF stack traces are ordered leaf-first; reverse for bottom-up flamegraphs.
+        user_ips: Tuple[int, ...] = ()
         if user_ips_str != "-":
-            for ip_hex in reversed(user_ips_str.split(",")):
-                if not ip_hex:
-                    continue
-                frames.append(sym.resolve_user_ip(pid, int(ip_hex, 16), insert_dso_name=insert_dso_name))
+            try:
+                user_ips = tuple(int(ip_hex, 16) for ip_hex in reversed(user_ips_str.split(",")) if ip_hex)
+            except ValueError:
+                continue
+            for ip in user_ips:
+                unique_pid_user_ips.add((pid, ip))
 
+        kernel_ips: Tuple[int, ...] = ()
         if kernel_ips_str != "-":
-            for ip_hex in reversed(kernel_ips_str.split(",")):
-                if not ip_hex:
-                    continue
-                frames.append(sym.resolve_kernel_ip(int(ip_hex, 16)))
+            try:
+                kernel_ips = tuple(int(ip_hex, 16) for ip_hex in reversed(kernel_ips_str.split(",")) if ip_hex)
+            except ValueError:
+                continue
+
+        rows.append((pid, comm, total_us, user_ips, kernel_ips))
+
+    if unique_pid_user_ips:
+        sym.prefetch_user_ips(unique_pid_user_ips)
+
+    for pid, comm, total_us, user_ips, kernel_ips in rows:
+        frames: List[str] = [comm]
+        for ip in user_ips:
+            frames.append(sym.resolve_user_ip(pid, ip, insert_dso_name=insert_dso_name))
+        for ip in kernel_ips:
+            frames.append(sym.resolve_kernel_ip(ip))
 
         if len(frames) > 1:
             pid_to_stacks[pid][";".join(frames)] += total_us

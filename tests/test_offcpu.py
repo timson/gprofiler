@@ -34,6 +34,8 @@ from gprofiler.utils.offcpu_symbolizer import (
     ElfSymbolTable,
     KernelSymbolizer,
     OffCpuSymbolizer,
+    batch_resolve_elf64_symbols,
+    parse_elf64_index,
     parse_elf64_symbols,
     parse_kallsyms_text,
     parse_offcpu_dump,
@@ -338,3 +340,70 @@ def test_hwmetrics_removed_from_profile_header() -> None:
     assert "hwmetrics" not in parsed_header
     assert "htmlblob" not in parsed_header
     assert parsed_header["metrics"] == {"cpu_avg": 1.0, "mem_avg": 2.0}
+
+
+def test_streaming_elf64_batch_resolve_and_gopclntab_seek(tmp_path: Path) -> None:
+    from gprofiler.utils.go_symbols import parse_gopclntab_header, resolve_gopclntab_from_file
+    from tests.test_native_and_python_improvements import (
+        _build_synthetic_gopclntab_v12,
+        _build_synthetic_gopclntab_v116,
+        _build_synthetic_gopclntab_v120,
+    )
+
+    # 1) Streaming ELF64 .symtab batch resolution (exact + unsized + miss)
+    elf_path = tmp_path / "cpp_app"
+    _build_synthetic_elf64_with_symtab(
+        elf_path,
+        [
+            (0x1000, 0x100, "_RNvNtCs1234_7mycrate2db5query"),
+            (0x1100, 0x80, "handle_request"),
+            (0x2000, 0, "unsized_asm_helper"),
+        ],
+        is_pie=True,
+    )
+    index = parse_elf64_index(str(elf_path))
+    assert index is not None
+    assert index.is_pie is True
+    resolved = batch_resolve_elf64_symbols(str(elf_path), index, [0x1020, 0x1140, 0x2030, 0x99999])
+    assert resolved == {
+        0x1020: "_RNvNtCs1234_7mycrate2db5query",
+        0x1140: "handle_request",
+        0x2030: "unsized_asm_helper",
+        0x99999: None,
+    }
+
+    # 2) Seek-based .gopclntab lookup across Go 1.2 / 1.16 / 1.20+ without loading full section
+    go_funcs = [
+        (0x401000, 0x401100, "runtime.goexit"),
+        (0x401100, 0x401250, "main.handleRequest"),
+        (0x401250, 0x401400, "main.main"),
+    ]
+    for name, payload, text_vaddr in [
+        ("v120", _build_synthetic_gopclntab_v120(0x401000, go_funcs), 0x401000),
+        ("v116", _build_synthetic_gopclntab_v116(go_funcs), 0),
+        ("v12", _build_synthetic_gopclntab_v12(go_funcs), 0),
+    ]:
+        pcln_file = tmp_path / f"go_{name}.bin"
+        pcln_file.write_bytes(b"\x00" * 64 + payload)
+        go_idx = parse_gopclntab_header(payload[:128], 64, len(payload), text_vaddr=text_vaddr)
+        assert go_idx is not None
+        with open(pcln_file, "rb") as f:
+            go_res = resolve_gopclntab_from_file(f, go_idx, [0x400FFF, 0x401000, 0x401188, 0x4013FF, 0x401400])
+        assert go_res == {
+            0x400FFF: None,
+            0x401000: "runtime.goexit",
+            0x401188: "main.handleRequest",
+            0x4013FF: "main.main",
+            0x401400: None,
+        }
+
+    # 3) End-to-end OffCpuSymbolizer batch prefetch using real ELF file on disk
+    ksym = KernelSymbolizer((0xFFFFFFFF81001000,), ("__schedule",))
+    sym = OffCpuSymbolizer(kernel_symbolizer=ksym)
+    sym._pid_maps[99] = (
+        [0x555555555000],
+        [AddressMapEntry(0x555555555000, 0x555555559000, 0x1000, str(elf_path))],
+    )
+    raw = "99 cpp_app 4200 555555555020,555555555140 ffffffff81001010\n"
+    parsed = parse_offcpu_dump(raw, symbolizer=sym, insert_dso_name=False)
+    assert parsed[99] == {"cpp_app;handle_request;mycrate::db::query;__schedule_[k]": 4200}
