@@ -1,12 +1,12 @@
 # gProfiler
 gProfiler combines multiple sampling profilers to produce unified visualization of
-what your CPU is spending time on, displaying stack traces of all processes running on your system
-across native programs<sup id="a1">[1](#perf-native)</sup> (includes Golang), Java and Python runtimes, and kernel routines.
+what your CPU is spending time on — as well as where threads block **off-CPU** (disk I/O, network/database sockets, locks, sleeps) — displaying stack traces of processes running on your system across native programs<sup id="a1">[1](#perf-native)</sup> (C, C++, Rust, Golang), Java, Python (3.6–3.15), Ruby, PHP, NodeJS, .NET, and kernel routines.
 
-gProfiler can upload its results to a [self hosted studio](https://localhost:4433) using [gprofiler performance studio]((https://github.com/intel/gprofiler-performance-studio), which aggregates the results from different instances over different periods of time and can give you a holistic view of what is happening on your entire cluster.
-To upload results, you will have to register and generate a token on the website.
+gProfiler can upload its results to a [self hosted studio](https://localhost:4433) (such as [Vihren](https://github.com/timson/vihren) or [gprofiler performance studio](https://github.com/intel/gprofiler-performance-studio)), which aggregates results across instances and time ranges for cluster-wide profiling.
 
-gProfiler runs on Linux (on x86_64 and Aarch64; Aarch64 support is not complete yet and not all runtime profilers are supported, see [architecture support](#architecture-support)).
+Prebuilt multi-runtime Docker images are published at `timson/gprofiler:latest` (Docker Hub) and `ghcr.io/timson/gprofiler:latest`.
+
+gProfiler runs on Linux (on x86_64 and Aarch64; see [architecture support](#architecture-support)).
 
 For installation methods, jump to [run as...](#run-as)
 
@@ -49,12 +49,20 @@ When `--upload-results` is used, gProfiler will communicate with a self hosted s
 If you [require an HTTPS proxy](#Using-HTTP-proxies), make sure the proxy has those domains whitelisted.
 
 ## Profiling options
+* `--mode`: Selects the profiling mode:
+    * `cpu` - (default) On-CPU profiling via `perf` + language runtime profilers.
+    * `offcpu` - Generic CO-RE eBPF off-CPU / I/O / lock latency profiling (see [Off-CPU profiling options](#off-cpu-profiling-options)).
+    * `gpu` - GPU stall profiling (`iaprof`).
+    * `allocation` - Memory allocation profiling.
+    * `none` - Disable profiling (metrics/metadata only).
+
+  > **Tip:** `cpu` and `offcpu` use per-mode process locks, so you can run both simultaneously on the same host or as two containers in the same Kubernetes DaemonSet Pod.
 * `--profiling-frequency`: The sampling frequency of the profiling, in *hertz*.
-* `--profiling-duration`: The duration of the each profiling session, in *seconds*.
+* `--profiling-duration`: The duration of each profiling session, in *seconds*.
 
 The default profiling frequency is *11 hertz*. Using higher frequency will lead to more accurate results, but will create greater overhead on the profiled system & programs.
 
-For each profiling session (each profiling duration), gProfiler produces outputs (writing local files and/or uploading the results to the Granulate Performance Studio).
+For each profiling session (each profiling duration), gProfiler produces outputs (writing local files and/or uploading the results to the server).
 
 ### Java profiling options
 
@@ -67,10 +75,13 @@ For each profiling session (each profiling duration), gProfiler produces outputs
 * `--python-mode`: Controls which profiler is used for Python.
     * `auto` - (default) try with PyPerf (eBPF), fall back to py-spy.
     * `pyperf` - Use PyPerf with no py-spy fallback.
-    * `pyspy`/`py-spy` - Use py-spy.
+    * `pyspy`/`py-spy` - Use py-spy (bundled `py-spy v0.4.4`, supports CPython 2.7 and 3.5–3.15).
     * `disabled` - Disable profilers for Python.
+* `--python-pyspy-native`: Enable `py-spy --native` to unwind native C/C++/Rust extension frames (e.g., NumPy, PyTorch, Polars, PyO3, Cython), tagged with `_[pn]`. Note: disables `--nonblocking` because `py-spy` must briefly pause threads for native unwinding.
+* `--python-pyspy-no-gil`: Disable `py-spy`'s `--gil` filter on Linux so threads running outside the GIL (native C/C++/Rust extensions releasing the GIL) are captured.
+* `--python-pyspy-idle`: Enable `py-spy --idle` wall-clock profiling (and omit `--gil`) to capture Python stacks while threads are blocked on I/O, sockets, or locks.
 
-Profiling using eBPF incurs lower overhead & provides kernel & native stacks.
+Profiling using eBPF incurs lower overhead & provides kernel & native stacks. For Python 3.12+, you can also set `PYTHONPERFSUPPORT=1` on your Python workloads so native `perf` / `offcpu` stacks resolve Python frames via `/tmp/perf-<nspid>.map`.
 
 ### PHP profiling options
 * `--php-mode phpspy`: Enable PHP profiling with phpspy.
@@ -98,19 +109,103 @@ This requires the entrypoint of application to be CommonJS script. (Doesn't work
 
 ### Golang profiling options
 
-Golang profiling is based on `perf`, used via the system profiler (explained in [System profiling options](#System-profiling-options)).
+Golang on-CPU profiling is based on `perf`, used via the system profiler (explained in [System profiling options](#system-profiling-options)).
 
-As with all native programs, the Golang program must have symbols - not stripped - otherwise, additional debug info files must be provided. Without symbols info (specifically the `.symtab` section) `perf` is unable to symbolicate the stacktraces of the program. In that case gProfiler will not tag the stacks as Golang and you will not see any symbols.
+gProfiler automatically symbolizes **stripped** Go binaries (built with `-ldflags="-s -w"`) by reading the embedded `.gopclntab` section using a low-memory seek-based index — both in CPU (`perf`) and off-CPU (`--mode offcpu`) modes. Keeping `.symtab` (avoiding `-s`) is still recommended when full inline/DWARF fidelity is desired.
 
-Make sure you are not passing `-s` to the `-ldflags` during your build - `-s` omits the symbols table; see more details [here](https://pkg.go.dev/cmd/link#hdr-Command_Line).
+For Go I/O and goroutine network-wait latency profiling, see [Off-CPU profiling options](#off-cpu-profiling-options) (including opt-in `--offcpu-go-io`).
 
 ### System profiling options
 
+gProfiler bundles Linux 6.12 `perf`, `elfutils 0.197`, `libunwind 1.8.3`, and built-in C++ & Rust (legacy + v0) symbol demangling.
+
 * `--perf-mode`: Controls the global perf strategy. Must be one of the following options:
     * `fp` - Use Frame Pointers for the call graph. *This is the default.*
-    * `dwarf` - Use DWARF for the call graph (adds the `--call-graph dwarf` argument to the `perf` command)
-    * `smart` - Run both `fp` and `dwarf`, then choose the result with the highest average of stack frames count, per process.
+    * `dwarf` - Use DWARF for the call graph (adds `--call-graph dwarf,<size>` to `perf`).
+    * `lbr` - Use Intel/AMD Last Branch Record (`--call-graph lbr`) for low-overhead hardware-assisted unwinding on supported x86_64 CPUs without frame pointers.
+    * `smart` - Run both `fp` and `dwarf`, then choose the result with the highest sample-weighted average stack depth per process.
     * `disabled` - Avoids running `perf` at all. See [perf-less mode](#perf-less-mode).
+* `--perf-dwarf-stack-size`: Maximum stack dump size in bytes for `--perf-mode dwarf|smart` (default: `16384`, max `65528`).
+* `--perf-inline`: Pass `--inline` to `perf script` to resolve inlined function frames. Improves C++ and Rust flamegraphs when debuginfo is available, at the cost of extra post-processing CPU time.
+
+### Off-CPU profiling options
+
+Run gProfiler with `--mode offcpu` to capture **where threads spend time blocked off-CPU** (disk I/O, network/database sockets, VFS, pipes, futexes/mutexes, sleeps, and scheduler runqueue preemption) across native (C/C++/Rust/Go), kernel, and Python workloads. Samples are weighted in **microseconds**.
+
+Off-CPU mode uses a CO-RE eBPF `sched_switch` tracer (x86_64 & Aarch64) with streaming low-memory ELF/Go `.gopclntab`/kernel symbolization, automatic Rust demangling, container `perf-<nspid>.map` resolution, and concurrent Python off-CPU sampling (`py-spy --offcpu` + optional `asyncio` coroutine off-CPU hook).
+
+#### Off-CPU flags
+
+* `--mode offcpu`: Enable generic eBPF off-CPU profiling mode.
+* `--offcpu-min-block-us`: Minimum off-CPU block duration in microseconds to record (filters short scheduling noise). Default: `1000` (1 ms).
+* `--offcpu-max-block-us`: Maximum off-CPU block duration in microseconds to record (`0` = unlimited). Set e.g. `5000000` (5 s) to exclude long idle worker/epoll sleeps. Default: `0`.
+* `--offcpu-state`: Comma-separated thread states to trace:
+    * `all` (default) — trace all off-CPU states.
+    * `uninterruptible` — D-state only (disk I/O, kernel locks).
+    * `interruptible` — S-state only (sockets, DB waits, futexes, sleeps).
+    * `running` — CPU runqueue preemption latency.
+* `--offcpu-filter`: Filter off-CPU stacks by reason category:
+    * `all` (default) — keep all categories.
+    * `no-idle` — drop `[wait:epoll]`, `[wait:sleep]`, `[wait:py_idle]` (recommended for production).
+    * `io` — keep only I/O categories (`[io:disk]`, `[io:network]`, `[io:vfs]`, `[io:pipe]`, `[io:py_network]`, `[io:py_disk]`, `[io:py_async_*]`, `[io:go_net_*]`).
+    * Or a comma-separated list of tokens: `io,disk,network,go,vfs,pipe,lock,idle,preempt,other`.
+* `--no-offcpu-categorize`: Disable inserting synthetic reason category frames (`[io:disk]`, `[io:network]`, `[io:vfs]`, `[io:pipe]`, `[io:py_network]`, `[io:py_disk]`, `[io:go_net_read]`, `[io:go_net_write]`, `[wait:lock]`, `[wait:epoll]`, `[wait:sleep]`, `[wait:preempt]`, `[wait:other]`) under each process.
+* `--offcpu-scope`: Parca/Pyroscope-style kernel cgroup v2 isolation scope:
+    * `auto` (default) — resolves to `k8s-workloads` inside Kubernetes and `containers` on Docker hosts.
+    * `k8s-workloads` — allowlists only non-system Kubernetes workload pod cgroups in the BPF kernel map.
+    * `containers` — allowlists only non-gProfiler container cgroups (excludes host daemons).
+    * `all` — profile all processes on the host (use only for dedicated debugging).
+* `--offcpu-include-namespaces`: Comma-separated Kubernetes namespaces to strictly allowlist (overrides `--offcpu-exclude-namespaces`; requires read-only `pods` `get`/`list` RBAC + `NODE_NAME`).
+* `--offcpu-exclude-namespaces`: Comma-separated Kubernetes namespaces to exclude when `--offcpu-include-namespaces` is not set. Default excludes: `kube-system`, `kube-public`, `kube-node-lease`, `gke-system`, `gke-mcs`, `gke-managed-system`, `gke-managed-cim`, `gke-managed-filestorecsi`, `gke-managed-volumepopulator`, `gmp-system`, `gmp-public`, `config-management-system`, `config-management-monitoring`, `istio-system`.
+* `--offcpu-go-io`: Opt-in (`default: False`) entry-only Go runtime netpoll eBPF uprobes (`runtime.netpollblock`, `runtime.netpollblockcommit`, `runtime.netpollready`, etc.) for Go 1.18+ containerized workloads, tagging network waits with `[io:go_net_read]` / `[io:go_net_write]`. Strictly fenced to non-host-PID-namespace, non-daemon workload binaries (never attaches to `containerd`, `containerd-shim`, `kubelet`, or `dockerd`).
+* `--offcpu-go-io-namespaces`: Optional comma-separated Kubernetes namespaces allowed for `--offcpu-go-io` uprobes (pods can also opt in individually via annotation `gprofiler.io/offcpu-go-io: "true"`).
+* `--no-offcpu-python`: Disable Python off-CPU stack collection (`py-spy --offcpu` and `asyncio` coroutine off-CPU dump pickup).
+* `--offcpu-path`: Custom path to the `offcpu` eBPF binary (defaults to the bundled binary).
+* `--offcpu-verbose`: Enable verbose libbpf logging from the `offcpu` binary.
+
+#### Kubernetes & GKE safety (Parca/Pyroscope-style cgroup isolation)
+
+On managed Kubernetes clusters such as **GKE (COS)**, tracing host runtime daemons (`containerd`, `containerd-shim`, `kubelet`) or attaching inode-wide uprobes to them can stall container lifecycle operations. gProfiler prevents this by default:
+
+1. **Kernel-side cgroup v2 allowlist**: The BPF program checks `bpf_get_current_cgroup_id()` at entry of `sched_switch` and drops non-allowlisted cgroups *before* any stack walk or BPF map write. Host cgroups are discovered directly via `/proc/1/root/sys/fs/cgroup` (no extra `/sys/fs/cgroup` volume mount required).
+2. **System daemon & `hostPID` exclusion**: Host daemons (`containerd*`, `kubelet`, `dockerd`, `runc`, `k3s`, `kube-proxy`, `systemd*`, `gke-*`, `gprofiler`) and all `hostPID: true` pods are always excluded — even without Kubernetes API RBAC.
+3. **Go uprobes are opt-in**: `--offcpu-go-io` defaults to `False`. When enabled, uprobes are fenced exclusively to allowlisted containerized Go workloads (capped at 16 binaries).
+4. **Pod annotations** (when read-only `pods` RBAC + `NODE_NAME` are provided):
+   * `gprofiler.io/offcpu: "false"` — exclude a specific pod from off-CPU profiling.
+   * `gprofiler.io/offcpu: "true"` — explicitly include a pod.
+   * `gprofiler.io/offcpu-go-io: "true"` — opt a specific Go pod into Go netpoll uprobes when `--offcpu-go-io` is enabled.
+
+#### Python `asyncio` coroutine off-CPU visibility
+
+Because `asyncio` multiplexes many coroutines onto a single OS thread sitting in `epoll_wait`, kernel off-CPU profilers alone only see the event loop. For full coroutine `await` chains (`[io:py_async_network]`, `[io:py_async_disk]`, `[wait:py_async_lock]`) with zero application code changes, mount [gprofiler/python_asyncio_offcpu.py](./gprofiler/python_asyncio_offcpu.py) as `sitecustomize.py` on `PYTHONPATH` in your Python container and set:
+
+```bash
+GPROFILER_ASYNCIO_OFFCPU=1
+# Optional tuning:
+GPROFILER_ASYNCIO_OFFCPU_INTERVAL=0.1   # Sampling interval in seconds (default: 0.1s = 10 Hz)
+GPROFILER_ASYNCIO_OFFCPU_DUMP_SEC=15    # Atomic dump interval in seconds (default: 15s)
+GPROFILER_ASYNCIO_OFFCPU_DIR=/tmp       # Output directory (default: /tmp)
+```
+
+gProfiler (`--mode offcpu`) automatically discovers and consumes `/proc/<pid>/root/tmp/gprofiler-asyncio-offcpu-<nspid>.*.col` dumps and merges them into the off-CPU flamegraph.
+
+#### Production & GKE recommendations
+
+* **Recommended off-CPU flags**:
+  ```bash
+  --mode=offcpu \
+  --offcpu-min-block-us=1000 \
+  --offcpu-max-block-us=5000000 \
+  --offcpu-filter=no-idle \
+  --disable-application-metadata
+  ```
+  - `--offcpu-filter=no-idle` and `--offcpu-max-block-us=5000000` keep flamegraphs focused on real latency/I/O/lock contention instead of idle worker loops.
+  - `--disable-application-metadata` avoids cold-start binary scanning and gets the first off-CPU profile uploaded within ~65–75 seconds.
+  - Use `--offcpu-filter=io` if you want a dedicated I/O-only view (disk, network, VFS, pipe, Python/Go I/O).
+* **Run CPU and Off-CPU side-by-side**: Deploy two containers (`--mode=cpu` and `--mode=offcpu`) in the same Kubernetes DaemonSet Pod (or two Docker containers on a host) pointing to the same `--service-name` and server.
+* **Enable K8s namespace/annotation filtering on GKE**: Grant the DaemonSet ServiceAccount read-only `pods` (`get`, `list`) RBAC and inject `NODE_NAME` via the Downward API so `kube-system` / `gke-system` / `gmp-system` pods are excluded at the kernel cgroup level (and use `--offcpu-include-namespaces=prod,api` if you want strict namespace allowlisting).
+* **Enable Go netpoll I/O uprobes selectively**: Leave `--offcpu-go-io` disabled cluster-wide on GKE unless needed; when needed, scope it tightly with `--offcpu-go-io --offcpu-go-io-namespaces=<your-go-namespace>` (or per-pod annotation `gprofiler.io/offcpu-go-io: "true"`).
+* **Resource limits**: Allocate `limits.memory: 512Mi` (typical RSS is ~100–140 MiB thanks to streaming ELF/Go symbolization) and `requests.cpu: 50m–100m` per container.
 
 ### Hardware event profiling options
 
@@ -225,12 +320,25 @@ It is also possible to add custom start and end time (in the form of UTC ISO 860
 This section lists the various execution modes for gProfiler (as a container, as an executable, etc...).
 
 ## Running as a Docker container
-Run the following to have gProfiler running continuously, uploading to Granulate Performance Studio:
+Run the following to have gProfiler running continuously (on-CPU mode), uploading to your profiling server:
 ```bash
-docker pull intel/gprofiler:latest
-docker run --name granulate-gprofiler -d --restart=on-failure:10 \
+docker pull timson/gprofiler:latest
+docker run --name gprofiler-cpu -d --restart=on-failure:10 \
     --pid=host --userns=host --privileged \
-	intel/gprofiler:latest -cu --token="<TOKEN>" --service-name="<SERVICE NAME>" [options]
+    timson/gprofiler:latest -cu \
+    --token="<TOKEN>" --service-name="<SERVICE NAME>" \
+    --server-host="<SERVER URL>" --glogger-server="<SERVER URL>" [options]
+```
+
+To also run generic eBPF **off-CPU** profiling alongside CPU profiling on the same host (automatically scoped to containers via cgroup v2):
+```bash
+docker run --name gprofiler-offcpu -d --restart=on-failure:10 \
+    --pid=host --userns=host --privileged \
+    timson/gprofiler:latest -cu --mode=offcpu \
+    --offcpu-min-block-us=1000 --offcpu-max-block-us=5000000 --offcpu-filter=no-idle \
+    --disable-application-metadata \
+    --token="<TOKEN>" --service-name="<SERVICE NAME>" \
+    --server-host="<SERVER URL>" --glogger-server="<SERVER URL>"
 ```
 
 ## Running as an executable
@@ -283,6 +391,115 @@ In case gProfiler spots this property is redacted, gProfiler will use the
 ## Running as a Kubernetes DaemonSet
 See [gprofiler.yaml](deploy/k8s/gprofiler.yaml) for a basic template of a DaemonSet running gProfiler.
 Make sure to insert the `GPROFILER_TOKEN` and `GPROFILER_SERVICE` variables in the appropriate location!
+
+### Recommended Kubernetes / GKE DaemonSet (CPU + safe Off-CPU)
+
+For Kubernetes and GKE clusters, run both `--mode=cpu` and `--mode=offcpu` containers in the same DaemonSet Pod with read-only `pods` RBAC and `NODE_NAME` so off-CPU profiling automatically isolates user workloads and excludes `containerd`, `kubelet`, `hostPID` pods, and system namespaces:
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gprofiler
+  namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: gprofiler-pod-reader
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: gprofiler-pod-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: gprofiler-pod-reader
+subjects:
+  - kind: ServiceAccount
+    name: gprofiler
+    namespace: default
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: gprofiler
+  namespace: default
+spec:
+  selector:
+    matchLabels:
+      app: gprofiler
+  template:
+    metadata:
+      labels:
+        app: gprofiler
+    spec:
+      serviceAccountName: gprofiler
+      hostPID: true
+      containers:
+        - name: gprofiler-cpu
+          image: timson/gprofiler:latest
+          args:
+            - "-cu"
+            - "--token=$(GPROFILER_TOKEN)"
+            - "--service-name=$(GPROFILER_SERVICE)"
+            - "--server-host=$(GPROFILER_SERVER)"
+            - "--glogger-server=$(GPROFILER_SERVER)"
+          env:
+            - name: GPROFILER_TOKEN
+              value: "<TOKEN>"
+            - name: GPROFILER_SERVICE
+              value: "<SERVICE NAME>"
+            - name: GPROFILER_SERVER
+              value: "http://vihren.vihren.svc.cluster.local:8080"
+          securityContext:
+            privileged: true
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+        - name: gprofiler-offcpu
+          image: timson/gprofiler:latest
+          args:
+            - "-cu"
+            - "--mode=offcpu"
+            - "--offcpu-min-block-us=1000"
+            - "--offcpu-max-block-us=5000000"
+            - "--offcpu-filter=no-idle"
+            - "--disable-application-metadata"
+            - "--token=$(GPROFILER_TOKEN)"
+            - "--service-name=$(GPROFILER_SERVICE)"
+            - "--server-host=$(GPROFILER_SERVER)"
+            - "--glogger-server=$(GPROFILER_SERVER)"
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: GPROFILER_TOKEN
+              value: "<TOKEN>"
+            - name: GPROFILER_SERVICE
+              value: "<SERVICE NAME>"
+            - name: GPROFILER_SERVER
+              value: "http://vihren.vihren.svc.cluster.local:8080"
+          securityContext:
+            privileged: true
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+```
+
+> **Note:** On GKE Autopilot, privileged DaemonSets are not permitted; use GKE Standard node pools. No extra `/sys/fs/cgroup` hostPath mount is required because gProfiler reads host cgroups via `/proc/1/root/sys/fs/cgroup`.
 
 ### Installing with Helm Chart
 Like with the DaemonSet, make sure to insert the `GPROFILER_TOKEN` and `GPROFILER_SERVICE` variables in the appropriate location.
@@ -491,9 +708,11 @@ gProfiler invokes `perf` in system wide mode, collecting profiling data for all 
 Alongside `perf`, gProfiler invokes runtime-specific profilers for processes based on these environments:
 * Java runtimes (version 7+) based on the HotSpot JVM, including the Oracle JDK and other builds of OpenJDK like AdoptOpenJDK and Azul Zulu.
   * Uses async-profiler.
-* The CPython interpreter, versions 2.7 and 3.5-3.10.
+* The CPython interpreter, versions 2.7 and 3.5–3.15.
   * eBPF profiling (based on PyPerf) requires Linux 4.14 or higher; see [Python profiling options](#python-profiling-options) for more info.
-  * If eBPF is not available for whatever reason, py-spy is used.
+  * If eBPF is not available for whatever reason (or on Python 3.11+), bundled `py-spy v0.4.4` is used.
+* Off-CPU latency profiling (`--mode offcpu`):
+  * Uses a CO-RE eBPF `sched_switch` tracer with kernel cgroup v2 allowlisting, streaming ELF/Go `.gopclntab`/kernel symbolization, Rust demangling, concurrent `py-spy --offcpu` for sleeping Python threads, optional `asyncio` coroutine off-CPU hook, and opt-in Go runtime netpoll I/O uprobes.
 * PHP (Zend Engine), versions 7.0-8.0.
   * Uses [Granulate's fork](https://github.com/Granulate/phpspy/) of the phpspy project.
 * Ruby versions (versions 1.9.1 to 3.0.1)
@@ -509,16 +728,17 @@ The runtime stacks are then merged into the data collected by `perf`, substituti
 
 ## Architecture support
 
-| Runtime                    | x86_64                            | Aarch64                           |
-|----------------------------|-----------------------------------|-----------------------------------|
-| perf (native, Golang, ...) | :heavy_check_mark:                | :heavy_check_mark:                |
-| Java (async-profiler)      | :heavy_check_mark:                | :heavy_check_mark:                |
-| Python (py-spy)            | :heavy_check_mark:                | :heavy_check_mark:                |
-| Python (PyPerf eBPF)       | :heavy_check_mark:                | :x:                               |
-| Ruby (rbspy)               | :heavy_check_mark:                | :heavy_check_mark:                |
-| PHP (phpspy)               | :heavy_check_mark:                | :heavy_check_mark: (experimental) |
-| NodeJS (perf)              | :heavy_check_mark:                | :heavy_check_mark:                |
-| .NET (dotnet-trace)        | :heavy_check_mark: (experimental) | :heavy_check_mark: (experimental) |
+| Runtime                              | x86_64                            | Aarch64                           |
+|--------------------------------------|-----------------------------------|-----------------------------------|
+| perf (native, C/C++, Rust, Go, ...)  | :heavy_check_mark:                | :heavy_check_mark:                |
+| Off-CPU (CO-RE eBPF + py-spy)        | :heavy_check_mark:                | :heavy_check_mark:                |
+| Java (async-profiler)                | :heavy_check_mark:                | :heavy_check_mark:                |
+| Python (py-spy v0.4.4)               | :heavy_check_mark:                | :heavy_check_mark:                |
+| Python (PyPerf eBPF)                 | :heavy_check_mark:                | :x:                               |
+| Ruby (rbspy)                         | :heavy_check_mark:                | :heavy_check_mark:                |
+| PHP (phpspy)                         | :heavy_check_mark:                | :heavy_check_mark: (experimental) |
+| NodeJS (perf)                        | :heavy_check_mark:                | :heavy_check_mark:                |
+| .NET (dotnet-trace)                  | :heavy_check_mark: (experimental) | :heavy_check_mark: (experimental) |
 
 ## perf-less mode
 
@@ -561,7 +781,8 @@ Additionally, each frame has a suffix which designates the profiler it originate
 | Native (async-profiler)               | Symbol name                                                                                                                                                                             | None                                                                                                     |
 | Python (PyPerf)                       | `package.(instance class if it's a method/classmethod).function_name (filename.py:line_number)`                                                                                         | `_[p]`                                                                                                   |
 | Native (PyPerf)                       | Symbol name                                                                                                                                                                             | `_[pn]`                                                                                                  |
-| Python (py-spy)                       | `package.function_name (filename.py:line_number)`                                                                                                                                       | `_[p]`                                                                                                   |
+| Python (py-spy)                       | `package.function_name (filename.py:line_number)`                                                                                                                                       | `_[p]` (`_[pn]` with `--python-pyspy-native`)                                                            |
+| Off-CPU category (eBPF / py-spy)      | `[io:disk]`, `[io:network]`, `[io:vfs]`, `[io:pipe]`, `[io:py_network]`, `[io:py_disk]`, `[io:py_async_*]`, `[io:go_net_*]`, `[wait:lock]`, `[wait:epoll]`, `[wait:sleep]`, `[wait:preempt]`, `[wait:other]` | None                                                                                                     |
 | NodeJS (perf)                         | Per NodeJS                                                                                                                                                                              | None                                                                                                     |
 | Ruby (rbspy)                          | Per rbspy                                                                                                                                                                               | `_[rb]`                                                                                                  |
 | PHP (phpspy)                          | Per phpspy                                                                                                                                                                              | `_[php]`                                                                                                 |
@@ -614,4 +835,4 @@ We recommend going through our [contribution guide](./CONTRIBUTING.md) for more 
 
 # Footnotes
 
-<a name="perf-native">1</a>: To profile native programs that were compiled without frame pointers, make sure you use the `--perf-mode smart` (which is the default). Read more about it in the [Profiling options](#profiling-options) section[↩](#a1)
+<a name="perf-native">1</a>: To profile native programs that were compiled without frame pointers, use `--perf-mode smart`, `--perf-mode dwarf`, or `--perf-mode lbr` (on supported x86_64 CPUs). Read more about it in the [System profiling options](#system-profiling-options) section.[↩](#a1)
