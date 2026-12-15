@@ -59,3 +59,74 @@ index c28f0ac..35b721a 100644
                  continue;
              }
  
+diff --git a/src/python_spy.rs b/src/python_spy.rs
+index e197b4c..3bf32d5 100644
+--- a/src/python_spy.rs
++++ b/src/python_spy.rs
+@@ -34,6 +34,8 @@ pub struct PythonSpy {
+     thread_name_lookup_time: Instant,
+     #[cfg(target_os = "linux")]
+     pub dockerized: bool,
++    #[cfg(target_os = "linux")]
++    ns_thread_ids: HashMap<Tid, Tid>,
+ }
+ 
+ impl PythonSpy {
+@@ -77,6 +79,8 @@ impl PythonSpy {
+             native,
+             #[cfg(target_os = "linux")]
+             dockerized: python_info.dockerized,
++            #[cfg(target_os = "linux")]
++            ns_thread_ids: HashMap::new(),
+             config: config.clone(),
+             short_filenames: HashMap::new(),
+             python_thread_ids: HashMap::new(),
+@@ -139,6 +143,27 @@ impl PythonSpy {
+                     continue;
+                 };
+                 thread_activity.insert(threadid, active);
++                #[cfg(target_os = "linux")]
++                if self.dockerized {
++                    let ns_tid = *self.ns_thread_ids.entry(threadid).or_insert_with(|| {
++                        let path = format!("/proc/{}/task/{}/status", self.pid, threadid);
++                        if let Ok(content) = std::fs::read_to_string(path) {
++                            for line in content.lines() {
++                                if let Some(rest) = line.strip_prefix("NSpid:") {
++                                    if let Some(last) = rest.split_whitespace().last() {
++                                        if let Ok(parsed) = last.parse::<Tid>() {
++                                            return parsed;
++                                        }
++                                    }
++                                }
++                            }
++                        }
++                        threadid
++                    });
++                    if ns_tid != threadid {
++                        thread_activity.insert(ns_tid, active);
++                    }
++                }
+             }
+         }
+ 
+@@ -237,12 +262,20 @@ impl PythonSpy {
+ 
+             // Figure out if the thread is sleeping from the OS if possible
+             trace.active = true;
++            let mut matched_os_thread = false;
+             if let Some(id) = trace.os_thread_id {
+                 let id = id as Tid;
+                 if let Some(active) = thread_activity.get(&id as _) {
+                     trace.active = *active;
++                    matched_os_thread = true;
+                 }
+             }
++            if !matched_os_thread
++                && !thread_activity.is_empty()
++                && thread_activity.values().all(|&a| !a)
++            {
++                trace.active = false;
++            }
+ 
+             // fallback to using a heuristic if we think the thread is still active
+             // Note that on linux the OS thread activity can only be gotten on x86_64
