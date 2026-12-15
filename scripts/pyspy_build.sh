@@ -16,6 +16,6 @@
 #
 set -exu
 
-git clone --depth 1 -b "$(cat pyspy_tag.txt)" https://github.com/Granulate/py-spy.git && git -C py-spy reset --hard "$(cat pyspy_commit.txt)"
+git clone --depth 1 -b "$(cat pyspy_tag.txt)" https://github.com/benfred/py-spy.git && git -C py-spy reset --hard "$(cat pyspy_commit.txt)"
 cd py-spy
-cargo build --release --target="$(uname -m)"-unknown-linux-musl
+cargo build --release --features unwind --target="$(uname -m)"-unknown-linux-musl

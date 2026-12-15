@@ -63,12 +63,14 @@ apt-get install -y --no-install-recommends \
     libslang2-dev \
     libbz2-dev \
     flex \
-    bison
+    bison \
+    pkg-config \
+    xz-utils
 
 cd /tmp
 
 # build & install libzstd (elfutils requires newer versions than available in apt)
-ZSTD_VERSION=1.5.2
+ZSTD_VERSION=1.6.0
 curl -L https://github.com/facebook/zstd/releases/download/v$ZSTD_VERSION/zstd-$ZSTD_VERSION.tar.gz -o zstd-$ZSTD_VERSION.tar.gz
 tar -xf zstd-$ZSTD_VERSION.tar.gz
 pushd zstd-$ZSTD_VERSION
@@ -77,13 +79,13 @@ popd
 rm -r zstd-$ZSTD_VERSION zstd-$ZSTD_VERSION.tar.gz
 
 # install newer versions of elfutils
-ELFUTILS_VERSION=0.187
+ELFUTILS_VERSION=0.197
 # sourceware is flaky, so we have some retries, and we use curl --retry-delay 5 --retry 5 but it's not enough as CURLE_HTTP2 is not retried on.
 retry 3 "curl --retry-delay 5 --retry 5 -L https://sourceware.org/elfutils/ftp/$ELFUTILS_VERSION/elfutils-$ELFUTILS_VERSION.tar.bz2 -o elfutils-$ELFUTILS_VERSION.tar.bz2"
 tar -xf elfutils-$ELFUTILS_VERSION.tar.bz2
 pushd elfutils-$ELFUTILS_VERSION
 # disable debuginfod, otherwise it will try to dlopen("libdebuginfod.so") in runtime & that can
 # cause problems, see https://github.com/intel/gprofiler/issues/340.
-./configure --disable-debuginfod --disable-libdebuginfod --prefix=/usr && make -j && make install
+./configure --disable-debuginfod --disable-libdebuginfod --disable-werror --prefix=/usr && make -j && make install
 popd
 rm -r elfutils-$ELFUTILS_VERSION elfutils-$ELFUTILS_VERSION.tar.bz2

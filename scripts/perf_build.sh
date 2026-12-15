@@ -16,11 +16,13 @@
 #
 set -euo pipefail
 
-# downloading the zip because the git is very large (this is also very large, but still smaller)
-curl -fSL --retry 3 --retry-delay 5 --retry-connrefused https://codeload.github.com/Granulate/linux/zip/5c103bf97fb268e4ea157f5e1c2a5bd6ad8c40dc -o linux.zip
-unzip -qq linux.zip
-rm linux.zip
-cd linux-*/
+LINUX_VERSION=6.12
+curl -fSL --retry 3 --retry-delay 5 --retry-connrefused "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${LINUX_VERSION}.tar.xz" -o linux.tar.xz
+tar -xJf linux.tar.xz
+rm linux.tar.xz
+cd "linux-${LINUX_VERSION}/"
+
+patch -p1 < ../perf_gprofiler.patch
 
 NO_LIBTRACEEVENT=1 NO_JEVENTS=1 make -C tools/perf LDFLAGS=-static -j "$(nproc)" perf
 cp tools/perf/perf /

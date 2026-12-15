@@ -27,6 +27,8 @@ from gprofiler.exceptions import CalledProcessError, PerfNoSupportedEvent
 from gprofiler.gprofiler_types import ProcessToStackSampleCounters
 from gprofiler.log import get_logger_adapter
 from gprofiler.utils import run_process
+from gprofiler.utils.demangle import demangle_symbol
+from gprofiler.utils.go_symbols import GoSymbolizer
 from gprofiler.utils.perf_process import PerfProcess, perf_path
 
 logger = get_logger_adapter(__name__)
@@ -36,7 +38,7 @@ logger = get_logger_adapter(__name__)
 # 7fe48f00faff __poll+0x4f (/lib/x86_64-linux-gnu/libc-2.31.so)
 FRAME_REGEX = re.compile(
     r"""
-    ^\s*[0-9a-f]+[ ]                                 # first a hexadecimal offset
+    ^\s*(?P<addr>[0-9a-f]+)[ ]                       # first a hexadecimal address/offset
     (?P<symbol>.*)[ ]                                # a symbol name followed by a space
     \( (?:                                           # dso name is either:
         \[ (?P<dso_brackets> [^]]+) \]               # - text enclosed in square brackets, e.g.: [vdso]
@@ -44,6 +46,7 @@ FRAME_REGEX = re.compile(
     ) \)$""",
     re.VERBOSE,
 )
+_SYM_OFFSET_RE = re.compile(r"\+0x[0-9a-fA-F]+$")
 SAMPLE_REGEX = re.compile(
     r"\s*(?P<comm>.+?)\s+(?P<pid>[\d-]+)/(?P<tid>[\d-]+)(?:\s+\[(?P<cpu>\d+)])?\s+(?P<time>\d+\.\d+):\s+"
     r"(?:(?P<freq>\d+)\s+)?(?P<event_family>[\w\-_/]+):(?:(?P<event>[\w-]+):)?(?P<suffix>[^\n]*)(?:\n(?P<stack>.*))?",
@@ -153,16 +156,41 @@ def valid_perf_pid(pid: int) -> bool:
     return pid not in (0, -1)
 
 
-def collapse_stack(comm: str, stack: str, insert_dso_name: bool = False) -> str:
+def collapse_stack(
+    comm: str,
+    stack: str,
+    insert_dso_name: bool = False,
+    pid: Optional[int] = None,
+    go_symbolizer: Optional[GoSymbolizer] = None,
+) -> str:
     """
     Collapse a single stack from "perf".
     """
     funcs = [comm]
+    last_dso: Optional[str] = None
     for line in reversed(stack.splitlines()):
         m = FRAME_REGEX.match(line)
         assert m is not None, f"bad line: {line}"
-        sym, dso = m.group("symbol"), m.group("dso_brackets") or m.group("dso_plain")
-        sym = sym.split("+")[0]  # strip the offset part.
+        sym, dso_brackets, dso_plain = m.group("symbol"), m.group("dso_brackets"), m.group("dso_plain")
+        is_inlined = dso_brackets is None and dso_plain == "inlined"
+        if is_inlined:
+            dso = last_dso if last_dso is not None else "inlined"
+        else:
+            dso = dso_brackets or dso_plain
+            last_dso = dso
+        sym = _SYM_OFFSET_RE.sub("", sym)  # strip trailing +0x... offset without breaking C++ operator+ symbols.
+        if (
+            sym == "[unknown]"
+            and go_symbolizer is not None
+            and pid is not None
+            and dso.startswith("/")
+            and not dso.startswith("/tmp/perf-")
+        ):
+            resolved = go_symbolizer.resolve(pid, dso, int(m.group("addr"), 16))
+            if resolved is not None:
+                sym = resolved
+        if sym.startswith(("_R", "_ZN")):
+            sym = demangle_symbol(sym)
         if sym == "[unknown]" and dso != "unknown":
             sym = f"({dso})"
         # append kernel annotation
@@ -181,6 +209,7 @@ def parse_perf_script_from_iterator(
     Parse perf script output from an iterator to avoid loading entire output into memory.
     """
     pid_to_collapsed_stacks_counters: ProcessToStackSampleCounters = defaultdict(Counter)
+    go_symbolizer = GoSymbolizer()
 
     current_sample_lines: List[str] = []
     sample_count = 0
@@ -191,7 +220,7 @@ def parse_perf_script_from_iterator(
             if current_sample_lines:
                 # Process the accumulated sample
                 sample = "\n".join(current_sample_lines)
-                _process_single_sample(sample, pid_to_collapsed_stacks_counters, insert_dso_name)
+                _process_single_sample(sample, pid_to_collapsed_stacks_counters, insert_dso_name, go_symbolizer)
                 sample_count += 1
                 current_sample_lines = []
         else:
@@ -201,7 +230,7 @@ def parse_perf_script_from_iterator(
     # Process final sample if no trailing empty line
     if current_sample_lines:
         sample = "\n".join(current_sample_lines)
-        _process_single_sample(sample, pid_to_collapsed_stacks_counters, insert_dso_name)
+        _process_single_sample(sample, pid_to_collapsed_stacks_counters, insert_dso_name, go_symbolizer)
         sample_count += 1
 
     logger.debug(f"Parsed perf script output: {sample_count} samples")
@@ -210,7 +239,10 @@ def parse_perf_script_from_iterator(
 
 
 def _process_single_sample(
-    sample: str, pid_to_collapsed_stacks_counters: ProcessToStackSampleCounters, insert_dso_name: bool
+    sample: str,
+    pid_to_collapsed_stacks_counters: ProcessToStackSampleCounters,
+    insert_dso_name: bool,
+    go_symbolizer: Optional[GoSymbolizer] = None,
 ) -> None:
     """Helper function to process a single sample and update counters."""
     try:
@@ -226,6 +258,8 @@ def _process_single_sample(
         comm = sample_dict["comm"]
         stack = sample_dict["stack"]
         if stack is not None:
-            pid_to_collapsed_stacks_counters[pid][collapse_stack(comm, stack, insert_dso_name)] += 1
+            pid_to_collapsed_stacks_counters[pid][
+                collapse_stack(comm, stack, insert_dso_name, pid=pid, go_symbolizer=go_symbolizer)
+            ] += 1
     except Exception:
         logger.exception(f"Error processing sample: {sample}")

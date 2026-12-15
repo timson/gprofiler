@@ -35,7 +35,7 @@ class PerfProcess:
     _PERF_MEMORY_USAGE_THRESHOLD = 512 * 1024 * 1024
     # default number of pages used by "perf record" when perf_event_mlock_kb=516
     # we use double for dwarf.
-    _MMAP_SIZES = {"fp": 129, "dwarf": 257}
+    _MMAP_SIZES = {"fp": 129, "lbr": 129, "dwarf": 257}
 
     def __init__(
         self,
@@ -54,13 +54,16 @@ class PerfProcess:
         custom_event_name: Optional[str] = None,
         use_period: bool = False,
         period_value: Optional[int] = None,
+        call_graph_type: Optional[str] = None,
+        inline: bool = False,
     ):
         self._start_time = 0.0
         self._frequency = frequency
         self._stop_event = stop_event
         self._output_path = output_path
-        self._type = "dwarf" if is_dwarf else "fp"
+        self._type = call_graph_type if call_graph_type is not None else ("dwarf" if is_dwarf else "fp")
         self._inject_jit = inject_jit
+        self._inline = inline
         self._use_cgroups = use_cgroups
         self._max_cgroups = max_cgroups
         self._pid_args = []
@@ -132,7 +135,7 @@ class PerfProcess:
             # System-wide profiling
             self._pid_args.append("-a")
 
-        self._extra_args = extra_args
+        self._extra_args = list(extra_args)
         self._switch_timeout_s = switch_timeout_s
         self._process: Optional[Popen] = None
         self._custom_event_name = custom_event_name
@@ -225,7 +228,7 @@ class PerfProcess:
                 self._stop_event,
                 lambda: os.path.exists(self._output_path),
             )
-            self.start_time = time.monotonic()
+            self._start_time = time.monotonic()
         except TimeoutError:
             process.kill()
             cleanup_process_reference(process=process)
@@ -353,9 +356,10 @@ class PerfProcess:
                 "script",
                 "-F",
                 "+pid",
-                "-i",
-                str(perf_data),
             ]
+            if self._inline:
+                perf_script_cmd.append("--inline")
+            perf_script_cmd.extend(["-i", str(perf_data)])
 
             # Use Popen directly for streaming instead of run_process
             perf_script_proc = Popen(

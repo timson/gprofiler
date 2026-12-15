@@ -10,7 +10,7 @@ for /f "usebackq tokens=*" %%a in (`type .\scripts\pyspy_commit.txt`) do SET COM
 
 ECHO "py-spy tag: %TAG% py-spy commit: %COMMIT%"
 
-git clone --depth 1 -b %TAG% https://github.com/Granulate/py-spy.git && git -C py-spy reset --hard %COMMIT%
+git clone --depth 1 -b %TAG% https://github.com/benfred/py-spy.git && git -C py-spy reset --hard %COMMIT%
 
 IF NOT EXIST .\dep\vs_BuildTools.exe (
 	ECHO Downloading Visual Studio Build Tools...

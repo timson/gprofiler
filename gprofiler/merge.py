@@ -22,7 +22,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from gprofiler.containers_client import ContainerNamesClient
 from gprofiler.gprofiler_types import ProcessToProfileData, ProfileData, ProfilingErrorStack, StackToSampleCount
-from gprofiler.hw_metrics import HWMetrics
 from gprofiler.log import get_logger_adapter
 from gprofiler.metadata import ProfileMetadata
 from gprofiler.metadata.enrichment import EnrichmentOptions
@@ -55,7 +54,6 @@ def _make_profile_metadata(
     add_container_names: bool,
     metadata: ProfileMetadata,
     metrics: Metrics,
-    hwmetrics: Optional[HWMetrics],
     flamegraph_html: Optional[str],
     application_metadata: Optional[List[Optional[Dict]]],
     application_metadata_enabled: bool,
@@ -77,8 +75,6 @@ def _make_profile_metadata(
         "application_metadata": application_metadata,
         "application_metadata_enabled": application_metadata_enabled,
         "profiling_mode": metadata["profiling_mode"],
-        "hwmetrics": hwmetrics.metrics_data if hwmetrics is not None else None,
-        "htmlblob": hwmetrics.metrics_html if hwmetrics is not None else None,
         "flamegraph_html": flamegraph_html,
     }
 
@@ -225,7 +221,6 @@ def concatenate_profiles(
     enrichment_options: EnrichmentOptions,
     metadata: ProfileMetadata,
     metrics: Metrics,
-    hwmetrics: Optional[HWMetrics],
     flamegraph_html: Optional[str] = None,
     external_app_metadata: PidToAppMetadata,
 ) -> str:
@@ -255,7 +250,6 @@ def concatenate_profiles(
             enrichment_options.container_names,
             metadata,
             metrics,
-            hwmetrics,
             flamegraph_html,
             application_metadata,
             enrichment_options.application_metadata,
@@ -272,7 +266,6 @@ def merge_profiles(
     enrichment_options: EnrichmentOptions,
     metadata: ProfileMetadata,
     metrics: Metrics,
-    hwmetrics: Optional[HWMetrics],
     flamegraph_html: Optional[str] = None,
     external_app_metadata: PidToAppMetadata,
 ) -> str:
@@ -325,7 +318,6 @@ def merge_profiles(
         enrichment_options=enrichment_options,
         metadata=metadata,
         metrics=metrics,
-        hwmetrics=hwmetrics,
         flamegraph_html=flamegraph_html,
         external_app_metadata=external_app_metadata,
     )

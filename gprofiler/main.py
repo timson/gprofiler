@@ -48,13 +48,13 @@ from gprofiler.consts import (
     DEFAULT_GPU_PROFILING_FREQUENCY,
     GPU_PROFILING_MODE,
     MAX_GPU_PROFILING_FREQUENCY,
+    OFFCPU_PROFILING_MODE,
 )
 from gprofiler.containers_client import ContainerNamesClient
 from gprofiler.diagnostics import log_diagnostics, set_diagnostics
 from gprofiler.dynamic_profiling_management.heartbeat import DynamicGProfilerManager, HeartbeatClient
 from gprofiler.exceptions import APIError, NoProfilersEnabledError
 from gprofiler.gprofiler_types import ProcessToProfileData, UserArgs, integers_list, positive_integer
-from gprofiler.hw_metrics import HWMetricsMonitor, HWMetricsMonitorBase, NoopHWMetricsMonitor
 from gprofiler.log import RemoteLogsHandler, initial_root_logger_setup
 from gprofiler.merge import concatenate_from_external_file, concatenate_profiles, merge_profiles
 from gprofiler.metadata import ProfileMetadata
@@ -63,7 +63,7 @@ from gprofiler.metadata.enrichment import EnrichmentOptions
 from gprofiler.metadata.external_metadata import ExternalMetadataStaleError, read_external_metadata
 from gprofiler.metadata.metadata_collector import get_current_metadata, get_static_metadata
 from gprofiler.metadata.system_metadata import get_hostname, get_run_mode, get_static_system_info
-from gprofiler.platform import is_aarch64, is_linux, is_windows
+from gprofiler.platform import is_linux, is_windows
 from gprofiler.profiler_state import ProfilerState
 from gprofiler.profilers.factory import get_profilers
 from gprofiler.profilers.perf import SystemProfiler
@@ -131,15 +131,12 @@ class GProfiler:
         duration: int,
         profile_api_version: str,
         profiling_mode: str,
-        collect_hw_metrics: bool,
         processes_to_profile: Optional[List[Process]],
         profile_spawned_processes: bool = True,
         remote_logs_handler: Optional[RemoteLogsHandler] = None,
         controller_process: Optional[Process] = None,
         external_metadata_path: Optional[Path] = None,
         heartbeat_file_path: Optional[Path] = None,
-        perfspect_path: Optional[Path] = None,
-        perfspect_duration: int = 60,
         verbose: bool = False,
     ):
         self._output_dir = output_dir
@@ -162,9 +159,6 @@ class GProfiler:
         self._duration = duration
         self._external_metadata_path = external_metadata_path
         self._heartbeat_file_path = heartbeat_file_path
-        self._collect_hw_metrics = collect_hw_metrics
-        self._perfspect_path = perfspect_path
-        self._perfspect_duration = perfspect_duration
         if self._collect_metadata:
             self._static_metadata = get_static_metadata(self._spawn_time, user_args, self._external_metadata_path)
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=10)
@@ -196,17 +190,6 @@ class GProfiler:
             )
         else:
             self._system_metrics_monitor = NoopSystemMetricsMonitor()
-
-        if self._collect_hw_metrics and self._perfspect_path is not None:
-            logger.info(f"Using perfspect path: {self._perfspect_path}")
-            self._hw_metrics_monitor: HWMetricsMonitorBase = HWMetricsMonitor(
-                self._profiler_state.stop_event,
-                perfspect_path=self._perfspect_path,
-                perfspect_duration=self._perfspect_duration,
-                verbose=verbose,
-            )
-        else:
-            self._hw_metrics_monitor = NoopHWMetricsMonitor()
 
         if isinstance(self.system_profiler, NoopProfiler) and not self.process_profilers:
             raise NoProfilersEnabledError()
@@ -322,7 +305,6 @@ class GProfiler:
         logger.info("Starting ...")
         self._profiler_state.stop_event.clear()
         self._system_metrics_monitor.start()
-        self._hw_metrics_monitor.start()
 
         # Check if system should skip continuous profilers due to process count
         skip_system_profilers = False
@@ -367,7 +349,6 @@ class GProfiler:
         logger.info("Stopping ...")
         self._profiler_state.stop_event.set()
         self._system_metrics_monitor.stop()
-        self._hw_metrics_monitor.stop()
         for prof in self.all_profilers:
             prof.stop()
 
@@ -451,20 +432,7 @@ class GProfiler:
                 }
             )
         metrics = self._system_metrics_monitor.get_metrics()
-        hwmetrics = self._hw_metrics_monitor.get_hw_metrics()
-        metrics.ext = sanitize_ext_metrics({**metrics.ext, **hwmetrics.ext})
-        if hwmetrics is None:
-            logger.info("No hw metrics were collected")
-        else:
-            if hwmetrics.metrics_data is None:
-                logger.info("No hw metrics_data were collected")
-            else:
-                logger.info("Collected hw metrics_data")
-
-            if hwmetrics.metrics_html is None:
-                logger.info("No hw metrics_html were collected")
-            else:
-                logger.info("Collected hw metrics_html")
+        metrics.ext = sanitize_ext_metrics(metrics.ext)
 
         try:
             external_app_metadata = read_external_metadata(self._external_metadata_path).application
@@ -484,7 +452,6 @@ class GProfiler:
                     enrichment_options=self._enrichment_options,
                     metadata=metadata,
                     metrics=metrics,
-                    hwmetrics=hwmetrics,
                     external_app_metadata=external_app_metadata,
                 )
             else:
@@ -495,7 +462,6 @@ class GProfiler:
                     enrichment_options=self._enrichment_options,
                     metadata=metadata,
                     metrics=metrics,
-                    hwmetrics=hwmetrics,
                     external_app_metadata=external_app_metadata,
                 )
 
@@ -515,7 +481,6 @@ class GProfiler:
                 enrichment_options=self._enrichment_options,
                 metadata=metadata,
                 metrics=metrics,
-                hwmetrics=hwmetrics,
                 flamegraph_html=flamegraph_html,
                 external_app_metadata=external_app_metadata,
             )
@@ -528,7 +493,6 @@ class GProfiler:
                 enrichment_options=self._enrichment_options,
                 metadata=metadata,
                 metrics=metrics,
-                hwmetrics=hwmetrics,
                 flamegraph_html=flamegraph_html,
                 external_app_metadata=external_app_metadata,
             )
@@ -723,10 +687,11 @@ def parse_cmd_args() -> configargparse.Namespace:
     parser.add_argument(
         "--mode",
         dest="profiling_mode",
-        choices=[CPU_PROFILING_MODE, GPU_PROFILING_MODE, "allocation", "none"],
+        choices=[CPU_PROFILING_MODE, OFFCPU_PROFILING_MODE, GPU_PROFILING_MODE, "allocation", "none"],
         default=CPU_PROFILING_MODE,
         help="Select gProfiler's profiling mode, default is %(default)s, available options are "
-        "%(choices)s; gpu will profile Intel GPUs and allocation will profile only Java processes",
+        "%(choices)s; offcpu profiles blocking/I/O/lock latency via eBPF across all languages, "
+        "gpu profiles Intel GPUs, and allocation profiles Java allocations",
     )
     parser.add_argument(
         "--alloc-interval",
@@ -1085,32 +1050,6 @@ def parse_cmd_args() -> configargparse.Namespace:
         help="Interval in seconds for sending heartbeats to server (default: %(default)s)",
     )
 
-    if is_linux() and not is_aarch64():
-        hw_metrics_options = parser.add_argument_group("hardware metrics")
-        hw_metrics_options.add_argument(
-            "--enable-hw-metrics-collection",
-            action="store_true",
-            default=False,
-            dest="collect_hw_metrics",
-            help="Enable to collect HW metrics through Perfspect tool which need to be installed separately.",
-        )
-        hw_metrics_options.add_argument(
-            "--perfspect-path",
-            type=str,
-            dest="tool_perfspect_path",
-            default=None,
-            help="Enable HW metrics collection with PerfSpect tool."
-            " Provide path to PerfSpect binary to enable collection.",
-        )
-        hw_metrics_options.add_argument(
-            "--perfspect-duration",
-            action="store",
-            type=positive_integer,
-            dest="tool_perfspect_duration",
-            default=60,
-            help="The default perfspect tool collection time is 60 second.",
-        )
-
     args = parser.parse_args()
 
     args.perf_inject = args.nodejs_mode == "perf"
@@ -1135,6 +1074,13 @@ def parse_cmd_args() -> configargparse.Namespace:
         if not args.alloc_interval:
             args.alloc_interval = DEFAULT_ALLOC_INTERVAL
         args.frequency = humanfriendly.parse_size(args.alloc_interval, binary=True)
+    elif args.profiling_mode == OFFCPU_PROFILING_MODE:
+        if args.alloc_interval is not None:
+            parser.error("--alloc-interval is only allowed in allocation profiling (--mode=allocation)")
+        if args.rootless:
+            parser.error("--rootless is not supported in offcpu profiling")
+        if not args.frequency:
+            args.frequency = DEFAULT_SAMPLING_FREQUENCY
     elif args.profiling_mode == GPU_PROFILING_MODE:
         if args.alloc_interval is not None:
             parser.error("--alloc-interval is only allowed in allocation profiling (--mode=allocation)")
@@ -1435,13 +1381,6 @@ def main() -> None:
         if args.heartbeat_file is not None:
             heartbeat_file_path = Path(args.heartbeat_file)
 
-        perfspect_path: Optional[Path] = None
-        if hasattr(args, "tool_perfspect_path") and args.tool_perfspect_path is not None:
-            perfspect_path = Path(args.tool_perfspect_path)
-            if not perfspect_path.is_file():
-                logger.error(f"PerfSpect tool {args.tool_perfspect_path} does not exist!")
-                sys.exit(1)
-
         try:
             log_system_info()
         except Exception:
@@ -1545,15 +1484,12 @@ def main() -> None:
                 duration=args.duration,
                 profile_api_version=args.profile_api_version,
                 profiling_mode=args.profiling_mode,
-                collect_hw_metrics=getattr(args, "collect_hw_metrics", False),
                 profile_spawned_processes=args.profile_spawned_processes,
                 remote_logs_handler=remote_logs_handler,
                 controller_process=controller_process,
                 processes_to_profile=processes_to_profile,
                 external_metadata_path=external_metadata_path,
                 heartbeat_file_path=heartbeat_file_path,
-                perfspect_path=perfspect_path,
-                perfspect_duration=getattr(args, "tool_perfspect_duration", 60),
                 verbose=args.verbose,
             )
             logger.info("gProfiler initialized and ready to start profiling")

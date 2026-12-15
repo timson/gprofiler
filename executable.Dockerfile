@@ -65,6 +65,7 @@ COPY scripts/libunwind_build.sh .
 RUN ./libunwind_build.sh
 
 COPY scripts/perf_build.sh .
+COPY scripts/perf_gprofiler.patch .
 RUN ./perf_build.sh
 
 # phpspy
@@ -129,6 +130,7 @@ COPY scripts/staticx_for_pyperf_patch.diff .
 COPY scripts/bcc_helpers_build.sh .
 COPY scripts/bpf_get_fs_offset /bpf_get_fs_offset
 COPY scripts/bpf_get_stack_offset /bpf_get_stack_offset
+COPY scripts/bpf_offcpu /bpf_offcpu
 COPY scripts/pyperf_env.sh .
 RUN ./pyperf_env.sh --with-staticx
 
@@ -228,15 +230,17 @@ RUN python3 -m pip install --no-cache-dir -r requirements.txt
 COPY exe-requirements.txt exe-requirements.txt
 RUN python3 -m pip install --no-cache-dir -r exe-requirements.txt
 
-# copy PyPerf, licenses and notice file.
+# copy PyPerf, offcpu, licenses and notice file.
 RUN mkdir -p gprofiler/resources/ruby && \
-    mkdir -p gprofiler/resources/python/pyperf
+    mkdir -p gprofiler/resources/python/pyperf && \
+    mkdir -p gprofiler/resources/offcpu
 COPY --from=bcc-build /bcc/bcc/LICENSE.txt gprofiler/resources/python/pyperf/
 COPY --from=bcc-build /bcc/bcc/licenses gprofiler/resources/python/pyperf/licenses
 COPY --from=bcc-build /bcc/bcc/NOTICE gprofiler/resources/python/pyperf/
 COPY --from=bcc-build /bcc/root/share/bcc/examples/cpp/PyPerf gprofiler/resources/python/pyperf/
 COPY --from=bcc-build /bpf_get_fs_offset/get_fs_offset gprofiler/resources/python/pyperf/
 COPY --from=bcc-build /bpf_get_stack_offset/get_stack_offset gprofiler/resources/python/pyperf/
+COPY --from=bcc-build /bpf_offcpu/offcpu gprofiler/resources/offcpu/
 
 COPY --from=pyspy-builder /tmp/py-spy/py-spy gprofiler/resources/python/py-spy
 COPY --from=rbspy-builder /tmp/rbspy/rbspy gprofiler/resources/ruby/rbspy

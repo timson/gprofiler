@@ -75,27 +75,56 @@ from gprofiler.utils.process import process_comm, search_proc_maps
 logger = get_logger_adapter(__name__)
 
 _module_name_in_stack = re.compile(r"\((?P<module_info>(?P<filename>[^\)]+?\.py):\d+)\)")
+_PYSPY_ANNOTATED_RE = re.compile(r"_\[(?:p|pn|k)\]$")
+_PYSPY_NATIVE_FRAME_RE = re.compile(r"\((?:[^\)]*\.so(?:\.\d+)*(?::\d+)?|[^\)]*\.(?:c|cc|cpp|cxx|h|hpp|rs|S|s):\d+)\)$")
+
+
+def _annotate_pyspy_stacks(stacks: StackToSampleCount, native: bool = False) -> StackToSampleCount:
+    """
+    Append `_[p]` (or `_[pn]` for native frames when --native is enabled) to py-spy stack frames,
+    matching the convention previously patched into Granulate/py-spy.
+    """
+    annotated: StackToSampleCount = Counter()
+    for stack, count in stacks.items():
+        frames = stack.split(";")
+        if len(frames) <= 1:
+            annotated[stack] += count
+            continue
+
+        new_frames = [frames[0]]
+        for frame in frames[1:]:
+            if _PYSPY_ANNOTATED_RE.search(frame):
+                new_frames.append(frame)
+            elif native and _PYSPY_NATIVE_FRAME_RE.search(frame):
+                new_frames.append(f"{frame}_[pn]")
+            else:
+                new_frames.append(f"{frame}_[p]")
+        annotated[";".join(new_frames)] += count
+    return annotated
 
 
 def _add_versions_to_process_stacks(process: Process, stacks: StackToSampleCount) -> StackToSampleCount:
+    all_modules_paths = {match.group("filename") for stack in stacks for match in _module_name_in_stack.finditer(stack)}
+    if not all_modules_paths:
+        return stacks
+
+    packages_versions = get_modules_versions(iter(all_modules_paths), process)
+
+    def _replace_module_name(module_name_match: Match) -> str:
+        package_info = packages_versions.get(module_name_match.group("filename"))
+        if package_info is not None:
+            package_name, package_version = package_info
+            return "({} [{}=={}])".format(
+                module_name_match.group("module_info"),
+                package_name,
+                package_version,
+            )
+        return cast(str, module_name_match.group())
+
     new_stacks: StackToSampleCount = Counter()
-    for stack in stacks:
-        modules_paths = (match.group("filename") for match in _module_name_in_stack.finditer(stack))
-        packages_versions = get_modules_versions(modules_paths, process)
-
-        def _replace_module_name(module_name_match: Match) -> str:
-            package_info = packages_versions.get(module_name_match.group("filename"))
-            if package_info is not None:
-                package_name, package_version = package_info
-                return "({} [{}=={}])".format(
-                    module_name_match.group("module_info"),
-                    package_name,
-                    package_version,
-                )
-            return cast(str, module_name_match.group())
-
+    for stack, count in stacks.items():
         new_stack = _module_name_in_stack.sub(_replace_module_name, stack)
-        new_stacks[new_stack] = stacks[stack]
+        new_stacks[new_stack] += count
 
     return new_stacks
 
@@ -109,7 +138,8 @@ def _add_versions_to_stacks(
         try:
             process = Process(pid)
         except NoSuchProcess:
-            # The process doesn't exist anymore so we can't analyze versions
+            # The process exited before we could inspect its packages; keep the stacks un-enriched.
+            result[pid] = stack_to_sample_count
             continue
         result[pid] = _add_versions_to_process_stacks(process, stack_to_sample_count)
 
@@ -201,11 +231,17 @@ class PySpyProfiler(SpawningProcessProfilerBase):
         add_versions: bool,
         python_pyspy_process: List[int],
         min_duration: int = 0,
+        native: bool = False,
+        gil: bool = True,
+        idle: bool = False,
     ):
         super().__init__(frequency, duration, profiler_state, min_duration)
         self.add_versions = add_versions
         self._metadata = PythonMetadata(self._profiler_state.stop_event)
         self._python_pyspy_process = python_pyspy_process
+        self._native = native
+        self._gil = gil
+        self._idle = idle
 
     def _make_command(self, pid: int, output_path: str, duration: int) -> List[str]:
         command = [
@@ -215,7 +251,6 @@ class PySpyProfiler(SpawningProcessProfilerBase):
             str(self._frequency),
             "-d",
             str(duration),
-            "--nonblocking",
             "--format",
             "raw",
             "-F",
@@ -225,8 +260,16 @@ class PySpyProfiler(SpawningProcessProfilerBase):
             str(pid),
             "--full-filenames",
         ]
-        if is_linux():
-            command += ["--gil"]
+        if self._native:
+            # py-spy disallows combining --native and --nonblocking because native unwinding must pause threads.
+            command.append("--native")
+        else:
+            command.append("--nonblocking")
+        if self._idle:
+            # Wall-clock/I/O profiling: include idle/blocked threads and omit --gil so I/O/DB waits are captured.
+            command.append("--idle")
+        elif is_linux() and self._gil:
+            command.append("--gil")
         return command
 
     def _profile_process(self, process: Process, duration: int, spawned: bool) -> ProfileData:
@@ -277,6 +320,7 @@ class PySpyProfiler(SpawningProcessProfilerBase):
             parsed = parse_one_collapsed_file(Path(local_output_path), comm)
             if self.add_versions:
                 parsed = _add_versions_to_process_stacks(process, parsed)
+            parsed = _annotate_pyspy_stacks(parsed, native=self._native)
             return ProfileData(parsed, appid, app_metadata, container_name)
 
     def _select_processes_to_profile(self) -> List[Process]:
@@ -387,6 +431,31 @@ class PySpyProfiler(SpawningProcessProfilerBase):
             " Note - gProfiler assumes that the given processes are kept running as long as gProfiler runs.",
         ),
         ProfilerArgument(
+            name="--python-pyspy-native",
+            dest="python_pyspy_native",
+            action="store_true",
+            default=False,
+            help="Enable py-spy --native mode to unwind native C/C++/Rust extension frames (e.g. NumPy, PyTorch, "
+            "Polars, PyO3, Cython). Note: disables --nonblocking because py-spy must pause threads to unwind native "
+            "stacks.",
+        ),
+        ProfilerArgument(
+            name="--python-pyspy-no-gil",
+            dest="python_pyspy_gil",
+            action="store_false",
+            default=True,
+            help="Disable py-spy's --gil filter on Linux so threads running outside the GIL (native C++/Rust "
+            "extensions, blocking I/O, or free-threaded Python 3.13t/3.14t) are included in profiles.",
+        ),
+        ProfilerArgument(
+            name="--python-pyspy-idle",
+            dest="python_pyspy_idle",
+            action="store_true",
+            default=False,
+            help="Enable py-spy --idle wall-clock profiling (and omit --gil) to capture Python stacks while "
+            "threads are blocked on I/O, database queries, network calls, or locks.",
+        ),
+        ProfilerArgument(
             name="--python-skip-pyperf-profiler-above",
             dest="python_skip_pyperf_profiler_above",
             type=positive_integer,
@@ -417,6 +486,9 @@ class PythonProfiler(ProfilerInterface):
         python_pyspy_process: List[int],
         min_duration: int = 0,
         python_skip_pyperf_profiler_above: int = 0,
+        python_pyspy_native: bool = False,
+        python_pyspy_gil: bool = True,
+        python_pyspy_idle: bool = False,
     ):
         if python_mode == "py-spy":
             python_mode = "pyspy"
@@ -431,6 +503,17 @@ class PythonProfiler(ProfilerInterface):
             if python_mode == "pyperf":
                 raise Exception(f"PyPerf is supported only on x86_64 (and not on this arch {get_arch()})")
             python_mode = "pyspy"
+
+        self._python_mode = python_mode
+        self._frequency = frequency
+        self._duration = duration
+        self._profiler_state = profiler_state
+        self._python_add_versions = python_add_versions
+        self._python_pyspy_process = python_pyspy_process
+        self._min_duration = min_duration
+        self._python_pyspy_native = python_pyspy_native
+        self._python_pyspy_gil = python_pyspy_gil
+        self._python_pyspy_idle = python_pyspy_idle
 
         if python_mode in ("auto", "pyperf"):
             self._ebpf_profiler = self._create_ebpf_profiler(
@@ -447,16 +530,22 @@ class PythonProfiler(ProfilerInterface):
             self._ebpf_profiler = None
 
         if python_mode == "pyspy" or (self._ebpf_profiler is None and python_mode == "auto"):
-            self._pyspy_profiler: Optional[PySpyProfiler] = PySpyProfiler(
-                frequency,
-                duration,
-                profiler_state,
-                add_versions=python_add_versions,
-                python_pyspy_process=python_pyspy_process,
-                min_duration=min_duration,
-            )
+            self._pyspy_profiler: Optional[PySpyProfiler] = self._create_pyspy_profiler()
         else:
             self._pyspy_profiler = None
+
+    def _create_pyspy_profiler(self) -> PySpyProfiler:
+        return PySpyProfiler(
+            self._frequency,
+            self._duration,
+            self._profiler_state,
+            add_versions=self._python_add_versions,
+            python_pyspy_process=self._python_pyspy_process,
+            min_duration=self._min_duration,
+            native=self._python_pyspy_native,
+            gil=self._python_pyspy_gil,
+            idle=self._python_pyspy_idle,
+        )
 
     if is_linux():
 
@@ -493,13 +582,13 @@ class PythonProfiler(ProfilerInterface):
         # Check PyPerf-specific skip logic first
         if self._ebpf_profiler is not None:
             if self._ebpf_profiler.should_skip_due_to_python_threshold():
-                # Skip PyPerf but keep py-spy as fallback
-                logger.info("PyPerf skipped due to Python process threshold, falling back to py-spy")
+                # Skip PyPerf and fall back to py-spy in auto mode
                 self._ebpf_profiler = None
-
-                # Ensure py-spy profiler exists as fallback
-                if self._pyspy_profiler is None:
-                    logger.warning("PyPerf skipped but no py-spy fallback available")
+                if self._pyspy_profiler is None and self._python_mode == "auto":
+                    logger.info("PyPerf skipped due to Python process threshold, falling back to py-spy")
+                    self._pyspy_profiler = self._create_pyspy_profiler()
+                elif self._pyspy_profiler is None:
+                    logger.warning("PyPerf skipped due to Python process threshold and no py-spy fallback configured")
 
         # Start the appropriate profiler
         if self._ebpf_profiler is not None:
@@ -521,9 +610,10 @@ class PythonProfiler(ProfilerInterface):
                 )
                 self._ebpf_profiler.start()
                 return {}  # empty this round
-        else:
-            assert self._pyspy_profiler is not None
+        elif self._pyspy_profiler is not None:
             return self._pyspy_profiler.snapshot()
+        else:
+            return {}
 
     def stop(self) -> None:
         if self._ebpf_profiler is not None:

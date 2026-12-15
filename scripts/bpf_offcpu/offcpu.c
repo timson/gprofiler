@@ -1,0 +1,395 @@
+/*
+ * Copyright (C) 2026 gProfiler Contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <getopt.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <bpf/bpf.h>
+#include <bpf/libbpf.h>
+#include "offcpu.h"
+#include "offcpu.skel.h"
+
+static volatile sig_atomic_t g_stop = 0;
+static volatile sig_atomic_t g_dump = 0;
+
+static void handle_stop(int sig)
+{
+    (void)sig;
+    g_stop = 1;
+}
+
+static void handle_dump(int sig)
+{
+    (void)sig;
+    g_dump = 1;
+}
+
+static int libbpf_print_fn(enum libbpf_print_level level, const char *format, va_list args)
+{
+    (void)level;
+    return vfprintf(stderr, format, args);
+}
+
+static uint64_t now_ms(void)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000ULL);
+}
+
+static __u32 parse_state_mask(const char *arg)
+{
+    if (strcmp(arg, "all") == 0)
+        return OFFCPU_STATE_ALL;
+
+    __u32 mask = 0;
+    char *copy = strdup(arg);
+    if (!copy)
+        return 0;
+
+    char *saveptr = NULL;
+    for (char *tok = strtok_r(copy, ",", &saveptr); tok != NULL; tok = strtok_r(NULL, ",", &saveptr)) {
+        if (strcmp(tok, "running") == 0 || strcmp(tok, "preempted") == 0)
+            mask |= OFFCPU_STATE_RUNNING;
+        else if (strcmp(tok, "interruptible") == 0 || strcmp(tok, "S") == 0)
+            mask |= OFFCPU_STATE_INTERRUPTIBLE;
+        else if (strcmp(tok, "uninterruptible") == 0 || strcmp(tok, "D") == 0)
+            mask |= OFFCPU_STATE_UNINTERRUPTIBLE;
+        else if (strcmp(tok, "other") == 0)
+            mask |= OFFCPU_STATE_OTHER;
+        else if (strcmp(tok, "all") == 0)
+            mask |= OFFCPU_STATE_ALL;
+        else {
+            free(copy);
+            return 0;
+        }
+    }
+    free(copy);
+    return mask;
+}
+
+static void sanitize_comm(const char *in, char *out, size_t out_len)
+{
+    size_t i;
+    for (i = 0; i + 1 < out_len && in[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (c <= ' ' || c == ';' || c > 126)
+            out[i] = '_';
+        else
+            out[i] = (char)c;
+    }
+    if (i == 0) {
+        out[0] = '?';
+        out[1] = '\0';
+    } else {
+        out[i] = '\0';
+    }
+}
+
+static void write_stack_ips(FILE *fp, int stack_fd, __s32 stack_id)
+{
+    if (stack_id < 0) {
+        fputc('-', fp);
+        return;
+    }
+
+    __u64 ips[OFFCPU_MAX_STACK_DEPTH];
+    __u32 id = (__u32)stack_id;
+    memset(ips, 0, sizeof(ips));
+    if (bpf_map_lookup_elem(stack_fd, &id, ips) != 0) {
+        fputc('-', fp);
+        return;
+    }
+
+    bool first = true;
+    for (int i = 0; i < OFFCPU_MAX_STACK_DEPTH; i++) {
+        if (ips[i] == 0)
+            break;
+        if (!first)
+            fputc(',', fp);
+        fprintf(fp, "%llx", (unsigned long long)ips[i]);
+        first = false;
+    }
+    if (first)
+        fputc('-', fp);
+}
+
+static int dump_counts(const char *output_prefix, int counts_fd, int stack_fd)
+{
+    char tmp_path[1024];
+    char final_path[1024];
+    uint64_t ts = now_ms();
+
+    int n1 = snprintf(tmp_path, sizeof(tmp_path), "%s.%llu.tmp", output_prefix, (unsigned long long)ts);
+    int n2 = snprintf(final_path, sizeof(final_path), "%s.%llu", output_prefix, (unsigned long long)ts);
+    if (n1 < 0 || (size_t)n1 >= sizeof(tmp_path) || n2 < 0 || (size_t)n2 >= sizeof(final_path)) {
+        fprintf(stderr, "output path too long\n");
+        return -1;
+    }
+
+    FILE *fp = fopen(tmp_path, "w");
+    if (!fp) {
+        fprintf(stderr, "failed to open %s: %s\n", tmp_path, strerror(errno));
+        return -1;
+    }
+
+    /* Snapshot keys first so we can safely delete them after reading. */
+    size_t cap = 4096;
+    size_t count = 0;
+    struct offcpu_key *keys = malloc(cap * sizeof(*keys));
+    if (!keys) {
+        fclose(fp);
+        unlink(tmp_path);
+        return -1;
+    }
+
+    struct offcpu_key key = {0};
+    struct offcpu_key next_key = {0};
+    struct offcpu_key *prev = NULL;
+
+    while (bpf_map_get_next_key(counts_fd, prev, &next_key) == 0) {
+        if (count == cap) {
+            cap *= 2;
+            struct offcpu_key *new_keys = realloc(keys, cap * sizeof(*keys));
+            if (!new_keys) {
+                free(keys);
+                fclose(fp);
+                unlink(tmp_path);
+                return -1;
+            }
+            keys = new_keys;
+        }
+        keys[count++] = next_key;
+        key = next_key;
+        prev = &key;
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        __u64 total_ns = 0;
+        if (bpf_map_lookup_elem(counts_fd, &keys[i], &total_ns) == 0) {
+            __u64 total_us = total_ns / 1000ULL;
+            if (total_us > 0) {
+                char comm[OFFCPU_TASK_COMM_LEN + 1];
+                sanitize_comm(keys[i].comm, comm, sizeof(comm));
+                fprintf(fp, "%u %s %llu ", keys[i].tgid, comm, (unsigned long long)total_us);
+                write_stack_ips(fp, stack_fd, keys[i].user_stack_id);
+                fputc(' ', fp);
+                write_stack_ips(fp, stack_fd, keys[i].kernel_stack_id);
+                fputc('\n', fp);
+            }
+        }
+        bpf_map_delete_elem(counts_fd, &keys[i]);
+    }
+
+    free(keys);
+
+    if (fflush(fp) != 0 || fclose(fp) != 0) {
+        unlink(tmp_path);
+        return -1;
+    }
+
+    if (rename(tmp_path, final_path) != 0) {
+        fprintf(stderr, "failed to rename %s -> %s: %s\n", tmp_path, final_path, strerror(errno));
+        unlink(tmp_path);
+        return -1;
+    }
+
+    return 0;
+}
+
+static void usage(const char *prog)
+{
+    fprintf(stderr,
+            "Usage: %s --output <path> [--min-block-us <us>] [--max-block-us <us>]\n"
+            "          [--state <all|uninterruptible|interruptible|running>] [--pid <p1,p2,...>]\n"
+            "          [--duration <sec>] [--verbose]\n",
+            prog);
+}
+
+int main(int argc, char **argv)
+{
+    const char *output_path = NULL;
+    uint64_t min_block_us = 1000;
+    uint64_t max_block_us = 0;
+    __u32 state_mask = OFFCPU_STATE_ALL;
+    const char *pids_arg = NULL;
+    int duration_s = 0;
+    bool verbose = false;
+
+    static struct option long_opts[] = {
+        {"output", required_argument, 0, 'o'},
+        {"min-block-us", required_argument, 0, 'm'},
+        {"max-block-us", required_argument, 0, 'M'},
+        {"state", required_argument, 0, 's'},
+        {"pid", required_argument, 0, 'p'},
+        {"duration", required_argument, 0, 'd'},
+        {"verbose", no_argument, 0, 'v'},
+        {0, 0, 0, 0},
+    };
+
+    int opt;
+    while ((opt = getopt_long(argc, argv, "o:m:M:s:p:d:v", long_opts, NULL)) != -1) {
+        switch (opt) {
+        case 'o':
+            output_path = optarg;
+            break;
+        case 'm':
+            min_block_us = strtoull(optarg, NULL, 10);
+            break;
+        case 'M':
+            max_block_us = strtoull(optarg, NULL, 10);
+            break;
+        case 's':
+            state_mask = parse_state_mask(optarg);
+            if (state_mask == 0) {
+                fprintf(stderr, "invalid --state value: %s\n", optarg);
+                return 2;
+            }
+            break;
+        case 'p':
+            pids_arg = optarg;
+            break;
+        case 'd':
+            duration_s = atoi(optarg);
+            break;
+        case 'v':
+            verbose = true;
+            break;
+        default:
+            usage(argv[0]);
+            return 2;
+        }
+    }
+
+    if (!output_path) {
+        usage(argv[0]);
+        return 2;
+    }
+
+    if (verbose)
+        libbpf_set_print(libbpf_print_fn);
+
+    struct rlimit rl = {RLIM_INFINITY, RLIM_INFINITY};
+    (void)setrlimit(RLIMIT_MEMLOCK, &rl);
+
+    struct offcpu_bpf *obj = offcpu_bpf__open();
+    if (!obj) {
+        fprintf(stderr, "failed to open offcpu BPF object\n");
+        return 1;
+    }
+
+    int err = offcpu_bpf__load(obj);
+    if (err) {
+        fprintf(stderr, "failed to load offcpu BPF object: %d\n", err);
+        goto cleanup;
+    }
+
+    struct offcpu_cfg cfg = {
+        .min_block_ns = min_block_us * 1000ULL,
+        .max_block_ns = max_block_us * 1000ULL,
+        .state_mask = state_mask,
+        .filter_pids = pids_arg != NULL ? 1U : 0U,
+    };
+
+    if (pids_arg != NULL) {
+        int pid_fd = bpf_map__fd(obj->maps.pid_filter);
+        char *copy = strdup(pids_arg);
+        if (!copy) {
+            err = -ENOMEM;
+            goto cleanup;
+        }
+        char *saveptr = NULL;
+        __u8 one = 1;
+        for (char *tok = strtok_r(copy, ",", &saveptr); tok != NULL; tok = strtok_r(NULL, ",", &saveptr)) {
+            __u32 pid = (__u32)strtoul(tok, NULL, 10);
+            if (pid > 0)
+                bpf_map_update_elem(pid_fd, &pid, &one, BPF_ANY);
+        }
+        free(copy);
+    }
+
+    __u32 zero = 0;
+    int cfg_fd = bpf_map__fd(obj->maps.cfg_map);
+    err = bpf_map_update_elem(cfg_fd, &zero, &cfg, BPF_ANY);
+    if (err) {
+        fprintf(stderr, "failed to configure offcpu BPF map: %d\n", err);
+        goto cleanup;
+    }
+
+    err = offcpu_bpf__attach(obj);
+    if (err) {
+        fprintf(stderr, "failed to attach offcpu BPF program: %d\n", err);
+        goto cleanup;
+    }
+
+    struct sigaction sa_stop = {0};
+    sa_stop.sa_handler = handle_stop;
+    sigemptyset(&sa_stop.sa_mask);
+    sigaction(SIGINT, &sa_stop, NULL);
+    sigaction(SIGTERM, &sa_stop, NULL);
+
+    struct sigaction sa_dump = {0};
+    sa_dump.sa_handler = handle_dump;
+    sigemptyset(&sa_dump.sa_mask);
+    sigaction(SIGUSR2, &sa_dump, NULL);
+
+    /* Create readiness marker file once attached and signal handlers are installed. */
+    int marker_fd = open(output_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (marker_fd < 0) {
+        fprintf(stderr, "failed to create marker file %s: %s\n", output_path, strerror(errno));
+        err = 1;
+        goto cleanup;
+    }
+    close(marker_fd);
+
+    int counts_fd = bpf_map__fd(obj->maps.counts_map);
+    int stack_fd = bpf_map__fd(obj->maps.stack_traces);
+
+    if (duration_s > 0) {
+        struct timespec req = {.tv_sec = duration_s, .tv_nsec = 0};
+        struct timespec rem = {0};
+        while (!g_stop && nanosleep(&req, &rem) == -1 && errno == EINTR)
+            req = rem;
+        if (!g_stop)
+            err = dump_counts(output_path, counts_fd, stack_fd);
+    } else {
+        while (!g_stop) {
+            pause();
+            if (g_dump) {
+                g_dump = 0;
+                if (dump_counts(output_path, counts_fd, stack_fd) != 0)
+                    fprintf(stderr, "warning: failed to dump offcpu counts\n");
+            }
+        }
+    }
+
+    unlink(output_path);
+
+cleanup:
+    offcpu_bpf__destroy(obj);
+    return err != 0 ? 1 : 0;
+}

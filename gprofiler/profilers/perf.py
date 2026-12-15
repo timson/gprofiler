@@ -17,7 +17,7 @@
 import os
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
 
 from granulate_utils.exceptions import MissingExePath
 from granulate_utils.golang import get_process_golang_version, is_golang_process
@@ -47,35 +47,46 @@ from gprofiler.utils.perf_process import PerfProcess
 
 logger = get_logger_adapter(__name__)
 
-DEFAULT_PERF_DWARF_STACK_SIZE = 8192
+DEFAULT_PERF_DWARF_STACK_SIZE = 16384
 
 
-def get_average_frame_count(samples: Iterable[str]) -> float:
+def _count_user_frames(sample: str) -> int:
+    kernel_split = sample.split("_[k];", 1)
+    if len(kernel_split) == 1:
+        kernel_split = sample.split("_[k] ", 1)
+
+    # Check if there are any "[unknown]" frames in this sample, if they are ignore it. This is helpful
+    # in perf_mode="smart", because DWARF stack can be deep but some of the frames might be unknown. In
+    # that situation we want to avoid counting unknown frames and then choose stacks that have better
+    # average depth.
+    frame_count_in_sample = kernel_split[0].count(";") - kernel_split[0].count("[unknown]")
+    # Do we have any kernel frames in this sample?
+    if len(kernel_split) > 1:
+        # example: "a;b;c;d_[k];e_[k] 1" should return the same value as "a;b;c 1", so we don't
+        # add 1 to the frames count like we do in the other branch.
+        return frame_count_in_sample
+    # no kernel frames, so e.g "a;b;c 1" and frame count is one more than ";" count.
+    return frame_count_in_sample + 1
+
+
+def get_average_frame_count(samples: Union[Mapping[str, int], Iterable[str]]) -> float:
     """
     Get the average frame count for all samples.
     Avoids counting kernel frames because this function is used to determine whether FP stacks
-    or DWARF stacks are to be used. FP stacks are collected regardless of FP or DWARF, so we don't
+    or DWARF stacks are to be used. Kernel frames are collected regardless of FP or DWARF, so we don't
     count them in this heuristic.
-    """
-    frame_count_per_samples = []
-    for sample in samples:
-        kernel_split = sample.split("_[k];", 1)
-        if len(kernel_split) == 1:
-            kernel_split = sample.split("_[k] ", 1)
 
-        # Check if there are any "[unknown]" frames in this sample, if they are ignore it. This is helpful
-        # in perf_mode="smart", because DWARF stack can be deep but some of the frames might be unknown. In
-        # that situation we want to avoid counting unknown frames and then choose stacks that has better
-        # sum(frame_count_per_samples)/len(frame_count_per_samples) ratio
-        frame_count_in_sample = kernel_split[0].count(";") - kernel_split[0].count("[unknown]")
-        # Do we have any kernel frames in this sample?
-        if len(kernel_split) > 1:
-            # example: "a;b;c;d_[k];e_[k] 1" should return the same value as "a;b;c 1", so we don't
-            # add 1 to the frames count like we do in the other branch.
-            frame_count_per_samples.append(frame_count_in_sample)
-        else:
-            # no kernel frames, so e.g "a;b;c 1" and frame count is one more than ";" count.
-            frame_count_per_samples.append(frame_count_in_sample + 1)
+    When passed a mapping of stack -> sample count, computes the sample-weighted average.
+    """
+    if isinstance(samples, Mapping):
+        total_weight = 0
+        weighted_sum = 0
+        for sample, weight in samples.items():
+            weighted_sum += _count_user_frames(sample) * weight
+            total_weight += weight
+        return weighted_sum / total_weight if total_weight > 0 else 0.0
+
+    frame_count_per_samples = [_count_user_frames(sample) for sample in samples]
     return sum(frame_count_per_samples) / len(frame_count_per_samples)
 
 
@@ -85,32 +96,39 @@ def add_highest_avg_depth_stacks_per_process(
     fp_to_dwarf_sample_ratio: float,
     merged_pid_to_stacks_counters: ProcessToStackSampleCounters,
 ) -> None:
-    for pid, fp_collapsed_stacks_counters in fp_perf.items():
-        if pid not in dwarf_perf:
+    for pid in fp_perf.keys() | dwarf_perf.keys():
+        fp_collapsed_stacks_counters = fp_perf.get(pid)
+        dwarf_collapsed_stacks_counters = dwarf_perf.get(pid)
+
+        if dwarf_collapsed_stacks_counters is None:
+            assert fp_collapsed_stacks_counters is not None
             merged_pid_to_stacks_counters[pid] = fp_collapsed_stacks_counters
             continue
 
-        fp_frame_count_average = get_average_frame_count(fp_collapsed_stacks_counters.keys())
-        dwarf_collapsed_stacks_counters = dwarf_perf[pid]
-        dwarf_frame_count_average = get_average_frame_count(dwarf_collapsed_stacks_counters.keys())
+        if fp_collapsed_stacks_counters is None:
+            merged_pid_to_stacks_counters[pid] = merge.scale_sample_counts(
+                dwarf_collapsed_stacks_counters, fp_to_dwarf_sample_ratio
+            )
+            continue
+
+        fp_frame_count_average = get_average_frame_count(fp_collapsed_stacks_counters)
+        dwarf_frame_count_average = get_average_frame_count(dwarf_collapsed_stacks_counters)
         if fp_frame_count_average > dwarf_frame_count_average:
             merged_pid_to_stacks_counters[pid] = fp_collapsed_stacks_counters
         else:
-            dwarf_collapsed_stacks_counters = merge.scale_sample_counts(
+            merged_pid_to_stacks_counters[pid] = merge.scale_sample_counts(
                 dwarf_collapsed_stacks_counters, fp_to_dwarf_sample_ratio
             )
-            merged_pid_to_stacks_counters[pid] = dwarf_collapsed_stacks_counters
 
 
 @register_profiler(
     "Perf",
-    possible_modes=["fp", "dwarf", "smart", "disabled"],
+    possible_modes=["fp", "dwarf", "lbr", "smart", "disabled"],
     default_mode="fp",
     supported_archs=["x86_64", "aarch64"],
-    profiler_mode_argument_help="Run perf with either FP (Frame Pointers), DWARF, or run both and intelligently merge"
-    " them by choosing the best result per process. If 'disabled' is chosen, do not invoke"
-    " 'perf' at all. The output, in that case, is the concatenation of the results from all"
-    " of the runtime profilers. Defaults to 'smart'.",
+    profiler_mode_argument_help="Run perf with FP (Frame Pointers), DWARF, LBR (Last Branch Record, hardware-assisted"
+    " unwinding on supported x86_64 CPUs without frame pointers), or 'smart' (run both FP and DWARF and choose the"
+    " best result per process). If 'disabled' is chosen, do not invoke 'perf' at all. Defaults to 'fp'.",
     profiler_arguments=[
         ProfilerArgument(
             "--perf-dwarf-stack-size",
@@ -119,6 +137,14 @@ def add_highest_avg_depth_stacks_per_process(
             type=int,
             default=DEFAULT_PERF_DWARF_STACK_SIZE,
             dest="perf_dwarf_stack_size",
+        ),
+        ProfilerArgument(
+            "--perf-inline",
+            help="Resolve inlined function frames in perf script (--inline). Improves C++ and Rust flamegraphs"
+            " when debuginfo is available, at the cost of extra post-processing time.",
+            action="store_true",
+            default=False,
+            dest="perf_inline",
         ),
         ProfilerArgument(
             "--perf-no-memory-restart",
@@ -180,6 +206,7 @@ class SystemProfiler(SystemProfilerBase):
         custom_event_name: Optional[str] = None,
         custom_event_args: Optional[List[str]] = None,
         perf_period: Optional[int] = None,
+        perf_inline: bool = False,
     ):
         super().__init__(frequency, duration, profiler_state, min_duration)
         self._perfs: List[PerfProcess] = []
@@ -193,6 +220,7 @@ class SystemProfiler(SystemProfilerBase):
         self._perf_mode = perf_mode
         self._perf_dwarf_stack_size = perf_dwarf_stack_size
         self._perf_inject = perf_inject
+        self._perf_inline = perf_inline
         self._perf_use_cgroups = perf_use_cgroups
         self._perf_max_cgroups = perf_max_cgroups
         self._perf_max_docker_containers = perf_max_docker_containers
@@ -233,7 +261,7 @@ class SystemProfiler(SystemProfilerBase):
                 output_path=os.path.join(self._profiler_state.storage_dir, "perf.fp"),
                 is_dwarf=False,
                 inject_jit=perf_inject,
-                extra_args=extra_args,
+                extra_args=list(extra_args),
                 processes_to_profile=self._profiler_state.processes_to_profile,
                 switch_timeout_s=switch_timeout_s,
                 use_cgroups=self._perf_use_cgroups,
@@ -242,20 +270,42 @@ class SystemProfiler(SystemProfilerBase):
                 custom_event_name=custom_event_name,
                 use_period=use_period,
                 period_value=perf_period,
+                inline=self._perf_inline,
+            )
+            self._perfs.append(self._perf_fp)
+        elif perf_mode == "lbr":
+            lbr_extra_args = extra_args + ["--call-graph", "lbr"]
+            self._perf_fp = PerfProcess(
+                frequency=self._frequency,
+                stop_event=self._profiler_state.stop_event,
+                output_path=os.path.join(self._profiler_state.storage_dir, "perf.lbr"),
+                is_dwarf=False,
+                call_graph_type="lbr",
+                inject_jit=perf_inject,
+                extra_args=lbr_extra_args,
+                processes_to_profile=self._profiler_state.processes_to_profile,
+                switch_timeout_s=switch_timeout_s,
+                use_cgroups=self._perf_use_cgroups,
+                max_cgroups=self._perf_max_cgroups,
+                max_docker_containers=self._perf_max_docker_containers,
+                custom_event_name=custom_event_name,
+                use_period=use_period,
+                period_value=perf_period,
+                inline=self._perf_inline,
             )
             self._perfs.append(self._perf_fp)
         else:
             self._perf_fp = None
 
         if perf_mode in ("dwarf", "smart"):
-            extra_args.extend(["--call-graph", f"dwarf,{perf_dwarf_stack_size}"])
+            dwarf_extra_args = extra_args + ["--call-graph", f"dwarf,{perf_dwarf_stack_size}"]
             self._perf_dwarf: Optional[PerfProcess] = PerfProcess(
                 frequency=self._frequency,
                 stop_event=self._profiler_state.stop_event,
                 output_path=os.path.join(self._profiler_state.storage_dir, "perf.dwarf"),
                 is_dwarf=True,
                 inject_jit=False,  # no inject in dwarf mode, yet
-                extra_args=extra_args,
+                extra_args=dwarf_extra_args,
                 processes_to_profile=self._profiler_state.processes_to_profile,
                 switch_timeout_s=switch_timeout_s,
                 use_cgroups=self._perf_use_cgroups,
@@ -264,6 +314,7 @@ class SystemProfiler(SystemProfilerBase):
                 custom_event_name=custom_event_name,
                 use_period=use_period,
                 period_value=perf_period,
+                inline=self._perf_inline,
             )
             self._perfs.append(self._perf_dwarf)
         else:

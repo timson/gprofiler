@@ -1,6 +1,5 @@
 import datetime
 import logging
-import os
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional
@@ -17,7 +16,6 @@ from gprofiler.metadata.enrichment import EnrichmentOptions
 from gprofiler.metadata.system_metadata import get_hostname
 from gprofiler.state import get_state
 from gprofiler.usage_loggers import NoopUsageLogger
-from gprofiler.utils import resource_path
 
 logger = logging.getLogger(__name__)
 
@@ -89,17 +87,6 @@ def create_profiler_args(
 
     new_args.continuous = combined_config.get("continuous", False)
     new_args.flamegraph = not new_args.continuous
-
-    # PerfSpect
-    if combined_config.get("enable_perfspect", False):
-        new_args.collect_hw_metrics = True
-        perfspect_path = resource_path("perfspect/perfspect")
-        if os.path.exists(perfspect_path) and os.access(perfspect_path, os.X_OK):
-            new_args.tool_perfspect_path = perfspect_path
-            logger.info(f"Using pre-installed PerfSpect at: {perfspect_path}")
-        else:
-            logger.error(f"PerfSpect not found at {perfspect_path}, hardware metrics disabled")
-            new_args.collect_hw_metrics = False
 
     max_processes = combined_config.get("max_processes", 10)
     new_args.max_processes_per_profiler = max_processes
@@ -207,10 +194,6 @@ def create_gprofiler_instance(args: configargparse.Namespace) -> Optional["GProf
     if hasattr(args, "heartbeat_file") and args.heartbeat_file:
         heartbeat_file_path = Path(args.heartbeat_file)
 
-    perfspect_path = None
-    if hasattr(args, "tool_perfspect_path") and args.tool_perfspect_path:
-        perfspect_path = Path(args.tool_perfspect_path)
-
     output_dir = getattr(args, "output_dir", None) or ""
     return GProfiler(
         output_dir=output_dir,
@@ -228,15 +211,12 @@ def create_gprofiler_instance(args: configargparse.Namespace) -> Optional["GProf
         duration=args.duration,
         profile_api_version=args.profile_api_version,
         profiling_mode=args.profiling_mode,
-        collect_hw_metrics=getattr(args, "collect_hw_metrics", False),
         profile_spawned_processes=getattr(args, "profile_spawned_processes", False),
         remote_logs_handler=None,
         controller_process=None,
         processes_to_profile=processes_to_profile,
         external_metadata_path=external_metadata_path,
         heartbeat_file_path=heartbeat_file_path,
-        perfspect_path=perfspect_path,
-        perfspect_duration=getattr(args, "tool_perfspect_duration", 60),
     )
 
 

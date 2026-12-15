@@ -116,7 +116,6 @@ def test_merge_profiles_onto_errors(input_dict: Dict[str, str], expected: str) -
         enrichment_options=enrichment_options,
         metadata=metadata,
         metrics=metrics,
-        hwmetrics=None,
         external_app_metadata={},
     ).split("\n", maxsplit=1)
     header, outcome = header_outcome[0], header_outcome[1] if len(header_outcome) == 2 else ""
@@ -149,7 +148,6 @@ def test_merge_profiles_metrics_header(metrics: Metrics, expected_ext: Dict[str,
         enrichment_options=enrichment_options,
         metadata=metadata,
         metrics=metrics,
-        hwmetrics=None,
         external_app_metadata={},
     ).split("\n", maxsplit=1)[0]
     assert header.startswith("# ")

@@ -16,12 +16,17 @@
 #
 set -euo pipefail
 
-# TODO support aarch64, after we support it in PyPerf
+# On aarch64, PyPerf is not built yet, so create dummy PyPerf offset helper files,
+# while still building the architecture-independent off-CPU eBPF profiler.
 if [ "$(uname -m)" != "x86_64" ]; then
     mkdir -p /bpf_get_fs_offset /bpf_get_stack_offset
     touch /bpf_get_fs_offset/get_fs_offset
     touch /bpf_get_stack_offset/get_stack_offset
-    exit 0
+    apt-get update
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential clang-12 llvm-12 libelf-dev zlib1g-dev git ca-certificates
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
 fi
 
 LLVM_STRIP=llvm-strip
@@ -31,17 +36,24 @@ fi
 
 LIBBPF_MAKE_FLAGS="BPFTOOL=/bpftool CLANG=clang-12 LLVM_STRIP=$LLVM_STRIP CFLAGS=-static"
 
-# The helpers' sources are vendored in scripts/bpf_get_{fs,stack}_offset and copied to / by executable.Dockerfile.
-# Upstream, each has libbpf as a git submodule; here both build against this libbpf commit.
+# The helpers' sources are vendored in scripts/bpf_* and copied to / by executable.Dockerfile.
+# Upstream, each has libbpf as a git submodule; here all build against this libbpf commit.
 LIBBPF_COMMIT=4f05fb027a08a8a66d03916cf6a68a91e2c720ea
 git init -q /libbpf
 git -C /libbpf fetch -q --depth=1 https://github.com/libbpf/libbpf.git "$LIBBPF_COMMIT"
 git -C /libbpf checkout -q FETCH_HEAD
-ln -s /libbpf /bpf_get_fs_offset/libbpf
-ln -s /libbpf /bpf_get_stack_offset/libbpf
 
-# shellcheck disable=SC2086
-cd /bpf_get_fs_offset && make $LIBBPF_MAKE_FLAGS
+if [ "$(uname -m)" = "x86_64" ]; then
+    ln -s /libbpf /bpf_get_fs_offset/libbpf
+    ln -s /libbpf /bpf_get_stack_offset/libbpf
 
+    # shellcheck disable=SC2086
+    cd /bpf_get_fs_offset && make $LIBBPF_MAKE_FLAGS
+
+    # shellcheck disable=SC2086
+    cd /bpf_get_stack_offset && make $LIBBPF_MAKE_FLAGS
+fi
+
+ln -s /libbpf /bpf_offcpu/libbpf
 # shellcheck disable=SC2086
-cd /bpf_get_stack_offset && make $LIBBPF_MAKE_FLAGS
+cd /bpf_offcpu && make $LIBBPF_MAKE_FLAGS

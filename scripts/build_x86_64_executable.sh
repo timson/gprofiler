@@ -30,8 +30,8 @@ else
     with_proxy=""
 fi
 
-# rust:1.86.0-alpine3.21
-PYSPY_RUST_BUILDER_VERSION=@sha256:541a1720c1cedddae9e17b4214075bf57c20bc7b176b4bba6bce3437c44d51ef
+# rust:1.100.1-alpine3.24
+PYSPY_RUST_BUILDER_VERSION=@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915
 # rust:1.59-alpine3.15
 RBSPY_RUST_BUILDER_VERSION=@sha256:65b63b7d003f7a492cc8e550a4830aaa1f4155b74387549a82985c8efb3d0e88
 # perf - ubuntu:18.04 (for older glibc, to support older kernels)

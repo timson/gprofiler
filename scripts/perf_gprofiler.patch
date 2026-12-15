@@ -1,0 +1,143 @@
+diff --git a/tools/bpf/bpftool/Makefile b/tools/bpf/bpftool/Makefile
+index 1111111..2222222 100644
+--- a/tools/bpf/bpftool/Makefile
++++ b/tools/bpf/bpftool/Makefile
+@@ -130,8 +130,8 @@ else
+ include $(FEATURES_DUMP)
+ endif
+ endif
+ 
+-LIBS = $(LIBBPF) -lelf -lz
+-LIBS_BOOTSTRAP = $(LIBBPF_BOOTSTRAP) -lelf -lz
++LIBS = $(LIBBPF) -lelf -lz -lzstd
++LIBS_BOOTSTRAP = $(LIBBPF_BOOTSTRAP) -lelf -lz -lzstd
+ ifeq ($(feature-libcap), 1)
+ CFLAGS += -DUSE_LIBCAP
+ LIBS += -lcap
+diff --git a/tools/build/feature/Makefile b/tools/build/feature/Makefile
+index 1111111..2222222 100644
+--- a/tools/build/feature/Makefile
++++ b/tools/build/feature/Makefile
+@@ -183,7 +183,7 @@ ifeq ($(findstring -static,${LDFLAGS}),-static)
+   endif
+ 
+   # Must put -ldl after -lebl for dependency
+-  DWARFLIBS += -ldl
++  DWARFLIBS += -ldl -lpthread
+ endif
+ 
+ $(OUTPUT)test-dwarf.bin:
+diff --git a/tools/perf/Makefile.config b/tools/perf/Makefile.config
+index 1111111..2222222 100644
+--- a/tools/perf/Makefile.config
++++ b/tools/perf/Makefile.config
+@@ -160,7 +160,7 @@ ifeq ($(findstring -static,${LDFLAGS}),-static)
+   endif
+ 
+   # Must put -ldl after -lebl for dependency
+-  DWARFLIBS += -ldl
++  DWARFLIBS += -ldl -lpthread
+ endif
+ FEATURE_CHECK_CFLAGS-libdw-dwarf-unwind := $(LIBDW_CFLAGS)
+ FEATURE_CHECK_LDFLAGS-libdw-dwarf-unwind := $(LIBDW_LDFLAGS) $(DWARFLIBS)
+diff --git a/tools/perf/builtin-record.c b/tools/perf/builtin-record.c
+index 1111111..2222222 100644
+--- a/tools/perf/builtin-record.c
++++ b/tools/perf/builtin-record.c
+@@ -3219,25 +3219,27 @@ static int switch_output_setup(struct record *rec)
+ 		return 0;
+ 	}
+ 
+-	if (!strcmp(s->str, "signal")) {
++	/* strstr, not strcmp, to allow signal to be combined with size/time. */
++	if (strstr(s->str, "signal")) {
+ do_signal:
+ 		s->signal = true;
+ 		pr_debug("switch-output with SIGUSR2 signal\n");
+-		goto enabled;
+ 	}
+ 
+ 	val = parse_tag_value(s->str, tags_size);
+ 	if (val != (unsigned long) -1) {
+ 		s->size = val;
+ 		pr_debug("switch-output with %s size threshold\n", s->str);
+-		goto enabled;
+ 	}
+ 
+ 	val = parse_tag_value(s->str, tags_time);
+ 	if (val != (unsigned long) -1) {
+ 		s->time = val;
+ 		pr_debug("switch-output with %s time threshold (%lu seconds)\n",
+ 			 s->str, s->time);
++	}
++
++	if (s->size || s->time || s->signal) {
+ 		goto enabled;
+ 	}
+ 
+diff --git a/tools/perf/builtin-script.c b/tools/perf/builtin-script.c
+index 1111111..2222222 100644
+--- a/tools/perf/builtin-script.c
++++ b/tools/perf/builtin-script.c
+@@ -819,7 +819,7 @@ static int perf_sample__fprintf_start(struct perf_script *script,
+ 		printed += fprintf(fp, "VCPU:%03d ", sample->vcpu);
+ 
+ 	if (PRINT_FIELD(COMM)) {
+-		const char *comm = thread ? thread__comm_str(thread) : ":-1";
++		const char *comm = thread ? thread__exec_comm_str(thread) : ":-1";
+ 
+ 		if (latency_format)
+ 			printed += fprintf(fp, "%8.8s ", comm);
+diff --git a/tools/perf/util/thread.c b/tools/perf/util/thread.c
+index 1111111..2222222 100644
+--- a/tools/perf/util/thread.c
++++ b/tools/perf/util/thread.c
+@@ -301,6 +301,27 @@ const char *thread__comm_str(struct thread *thread)
+ 	return str;
+ }
+ 
++static const char *__thread__exec_comm_str(struct thread *thread)
++{
++	const struct comm *comm = thread__exec_comm(thread);
++
++	if (!comm)
++		return NULL;
++
++	return comm__str(comm);
++}
++
++const char *thread__exec_comm_str(struct thread *thread)
++{
++	const char *str;
++
++	down_read(thread__comm_lock(thread));
++	str = __thread__exec_comm_str(thread);
++	up_read(thread__comm_lock(thread));
++
++	return str;
++}
++
+ static int __thread__comm_len(struct thread *thread, const char *comm)
+ {
+ 	if (!comm)
+@@ -392,7 +413,7 @@ static int thread__clone_maps(struct thread *thread, struct thread *parent, bool
+ int thread__fork(struct thread *thread, struct thread *parent, u64 timestamp, bool do_maps_clone)
+ {
+ 	if (thread__comm_set(parent)) {
+-		const char *comm = thread__comm_str(parent);
++		const char *comm = thread__exec_comm_str(parent);
+ 		int err;
+ 		if (!comm)
+ 			return -ENOMEM;
+diff --git a/tools/perf/util/thread.h b/tools/perf/util/thread.h
+index 1111111..2222222 100644
+--- a/tools/perf/util/thread.h
++++ b/tools/perf/util/thread.h
+@@ -105,6 +105,7 @@ int thread__comm_len(struct thread *thread);
+ struct comm *thread__comm(struct thread *thread);
+ struct comm *thread__exec_comm(struct thread *thread);
+ const char *thread__comm_str(struct thread *thread);
++const char *thread__exec_comm_str(struct thread *thread);
+ int thread__insert_map(struct thread *thread, struct map *map);
+ int thread__fork(struct thread *thread, struct thread *parent, u64 timestamp, bool do_maps_clone);
+ size_t thread__fprintf(struct thread *thread, FILE *fp);

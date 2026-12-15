@@ -1,0 +1,321 @@
+#
+# Copyright (C) 2026 gProfiler Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+import json
+import signal
+import struct
+from pathlib import Path
+from threading import Event
+from typing import List, Tuple
+from unittest.mock import MagicMock, patch
+
+from gprofiler.consts import OFFCPU_PROFILING_MODE
+from gprofiler.gprofiler_types import UserArgs
+from gprofiler.merge import merge_profiles
+from gprofiler.metadata.enrichment import EnrichmentOptions
+from gprofiler.profiler_state import ProfilerState
+from gprofiler.profilers.factory import get_profilers
+from gprofiler.profilers.offcpu import OffCpuProfiler
+from gprofiler.system_metrics import Metrics
+from gprofiler.utils.offcpu_symbolizer import (
+    AddressMapEntry,
+    ElfSymbolTable,
+    KernelSymbolizer,
+    OffCpuSymbolizer,
+    parse_elf64_symbols,
+    parse_kallsyms_text,
+    parse_offcpu_dump,
+    parse_perf_map_text,
+    parse_proc_maps_text,
+)
+
+
+def _make_profiler_state(tmp_path: Path, insert_dso_name: bool = False) -> ProfilerState:
+    return ProfilerState(
+        stop_event=Event(),
+        storage_dir=str(tmp_path),
+        profile_spawned_processes=False,
+        insert_dso_name=insert_dso_name,
+        profiling_mode=OFFCPU_PROFILING_MODE,
+        container_names_client=None,
+        processes_to_profile=None,
+        max_processes_per_profiler=0,
+        max_system_processes_for_system_profilers=0,
+    )
+
+
+def _build_synthetic_elf64_with_symtab(path: Path, funcs: List[Tuple[int, int, str]], *, is_pie: bool = False) -> None:
+    """Create a minimal valid ELF64 binary with PT_LOAD + .symtab + .strtab + .shstrtab."""
+    strtab = bytearray(b"\x00")
+    symtab = bytearray(24)  # STN_UNDEF
+    for addr, size, name in funcs:
+        name_off = len(strtab)
+        strtab.extend(name.encode("utf-8") + b"\x00")
+        # Elf64_Sym: st_name(I), st_info(B), st_other(B), st_shndx(H), st_value(Q), st_size(Q)
+        st_info = (1 << 4) | 2  # STB_GLOBAL | STT_FUNC
+        symtab.extend(struct.pack("<IBBHQQ", name_off, st_info, 0, 1, addr, size))
+
+    shstrtab = b"\x00.symtab\x00.strtab\x00.shstrtab\x00"
+
+    ehdr_size = 64
+    phdr_size = 56
+    phoff = ehdr_size
+    sym_off = phoff + phdr_size
+    str_off = sym_off + len(symtab)
+    shstr_off = str_off + len(strtab)
+    shoff = shstr_off + len(shstrtab)
+
+    e_type = 3 if is_pie else 2  # ET_DYN vs ET_EXEC
+    ehdr = bytearray(ehdr_size)
+    ehdr[0:4] = b"\x7fELF"
+    ehdr[4] = 2  # ELFCLASS64
+    ehdr[5] = 1  # ELFDATA2LSB
+    ehdr[6] = 1  # EV_CURRENT
+    struct.pack_into(
+        "<HHIQQQIHHHHHH",
+        ehdr,
+        16,
+        e_type,
+        62,
+        1,
+        0x1000 if is_pie else 0x401000,
+        phoff,
+        shoff,
+        0,
+        ehdr_size,
+        phdr_size,
+        1,
+        64,
+        4,
+        3,
+    )
+
+    # PT_LOAD executable segment: vaddr == file_offset for simplicity (exec_vaddr_minus_offset == 0)
+    phdr = struct.pack("<IIQQQQQQ", 1, 5, 0x1000, 0x1000 if is_pie else 0x401000, 0, 0x2000, 0x2000, 0x1000)
+
+    sh_null = bytes(64)
+    sh_symtab = struct.pack("<IIQQQQIIQQ", 1, 2, 0, 0, sym_off, len(symtab), 2, 1, 8, 24)
+    sh_strtab = struct.pack("<IIQQQQIIQQ", 9, 3, 0, 0, str_off, len(strtab), 0, 0, 1, 0)
+    sh_shstr = struct.pack("<IIQQQQIIQQ", 17, 3, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0)
+
+    path.write_bytes(
+        bytes(ehdr) + phdr + bytes(symtab) + bytes(strtab) + shstrtab + sh_null + sh_symtab + sh_strtab + sh_shstr
+    )
+
+
+def test_kallsyms_parsing_and_lookup() -> None:
+    text = (
+        "0000000000000000 T zeroed_out\n"
+        "ffffffff81001000 T __schedule\n"
+        "ffffffff81002000 t tcp_recvmsg\n"
+        "ffffffff81003000 D some_data_var\n"
+        "ffffffff81004000 W futex_wait_queue\n"
+    )
+    addrs, names = parse_kallsyms_text(text)
+    ksym = KernelSymbolizer(addrs, names)
+    assert ksym.resolve(0xFFFFFFFF81001040) == "__schedule_[k]"
+    assert ksym.resolve(0xFFFFFFFF81002500) == "tcp_recvmsg_[k]"
+    assert ksym.resolve(0xFFFFFFFF81004010) == "futex_wait_queue_[k]"
+    assert ksym.resolve(0x0000000000001000) == "[unknown]_[k]"
+
+
+def test_parse_elf64_symtab_and_pie(tmp_path: Path) -> None:
+    elf_path = tmp_path / "rust_app"
+    _build_synthetic_elf64_with_symtab(
+        elf_path,
+        [
+            (0x1000, 0x100, "_RNvNtCs1234_7mycrate2db5query"),
+            (0x1100, 0x80, "handle_request"),
+        ],
+        is_pie=True,
+    )
+
+    symtab = parse_elf64_symbols(str(elf_path))
+    assert isinstance(symtab, ElfSymbolTable)
+    assert symtab.is_pie is True
+    assert symtab.lookup(0x1020) == "_RNvNtCs1234_7mycrate2db5query"
+    assert symtab.lookup(0x1140) == "handle_request"
+    assert symtab.lookup(0x2000) is None
+
+
+def test_parse_proc_maps_and_perf_map() -> None:
+    maps_text = (
+        "555555554000-555555555000 r--p 00000000 08:01 123 /app/server\n"
+        "555555555000-555555559000 r-xp 00001000 08:01 123 /app/server\n"
+        "7f0000000000-7f0000100000 r-xp 00000000 00:00 0 [vdso]\n"
+    )
+    entries = parse_proc_maps_text(maps_text)
+    assert len(entries) == 2
+    assert entries[0] == AddressMapEntry(0x555555555000, 0x555555559000, 0x1000, "/app/server")
+    assert entries[1].path == "[vdso]"
+
+    starts, ends, names = parse_perf_map_text("7f1000 100 JIT::executeQuery\n7f2000 80 JIT::main\n")
+    assert starts == (0x7F1000, 0x7F2000)
+    assert ends == (0x7F1100, 0x7F2080)
+    assert names == ("JIT::executeQuery", "JIT::main")
+
+
+def test_parse_offcpu_dump_full_stack_symbolization() -> None:
+    ksym = KernelSymbolizer(
+        addrs=(0xFFFFFFFF81001000, 0xFFFFFFFF81002000),
+        names=("__schedule", "tcp_recvmsg"),
+    )
+    sym = OffCpuSymbolizer(kernel_symbolizer=ksym)
+    sym._pid_maps[42] = (
+        [0x555555555000],
+        [AddressMapEntry(0x555555555000, 0x555555559000, 0x1000, "/app/rust_svc")],
+    )
+    sym._dso_symtabs[(42, "/app/rust_svc")] = ElfSymbolTable(
+        starts=(0x1000, 0x1100),
+        ends=(0x1100, 0x1200),
+        names=("_RNvNtCs1234_7mycrate2db5query", "main"),
+        is_pie=True,
+        exec_vaddr_minus_offset=0,
+    )
+
+    # Raw BPF stacks are leaf-first: query -> main (user), __schedule -> tcp_recvmsg (kernel)
+    raw = (
+        "42 rust_svc 15000 555555555020,555555555110 ffffffff81001010,ffffffff81002030\n"
+        "42 rust_svc 5000 555555555020,555555555110 ffffffff81001010,ffffffff81002030\n"
+    )
+    parsed = parse_offcpu_dump(raw, symbolizer=sym, insert_dso_name=False)
+    assert parsed[42] == {"rust_svc;main;mycrate::db::query;tcp_recvmsg_[k];__schedule_[k]": 20000}
+
+
+def test_offcpu_profiler_command_metadata_and_snapshot(tmp_path: Path) -> None:
+    state = _make_profiler_state(tmp_path)
+    profiler = OffCpuProfiler(
+        frequency=11,
+        duration=1,
+        profiler_state=state,
+        offcpu_mode="enabled",
+        offcpu_min_block_us=2000,
+        offcpu_max_block_us=5000000,
+        offcpu_state="uninterruptible,interruptible",
+        offcpu_path="/usr/local/bin/offcpu",
+        offcpu_verbose=True,
+    )
+
+    cmd = profiler._build_command()
+    assert cmd[0] == "/usr/local/bin/offcpu"
+    assert "--min-block-us" in cmd and "2000" in cmd
+    assert "--max-block-us" in cmd and "5000000" in cmd
+    assert "--state" in cmd and "uninterruptible,interruptible" in cmd
+    assert "--verbose" in cmd
+
+    meta = profiler.get_profile_metadata()
+    assert meta["sampling_event"] == "off-cpu"
+    assert meta["offcpu_unit"] == "microseconds"
+    assert meta["offcpu_min_block_us"] == 2000
+
+    # Simulate running offcpu process dumping a snapshot file on SIGUSR2
+    mock_proc = MagicMock()
+    mock_proc.poll.return_value = None
+
+    def _fake_signal(sig: int) -> None:
+        assert sig == signal.SIGUSR2
+        dump_file = Path(f"{profiler._output_path}.12345")
+        dump_file.write_text("777 my_app 8500 - ffffffff81002010\n", encoding="utf-8")
+
+    mock_proc.send_signal.side_effect = _fake_signal
+    profiler._process = mock_proc
+    profiler._kernel_symbolizer = KernelSymbolizer((0xFFFFFFFF81002000,), ("io_schedule",))
+
+    with patch.object(state.stop_event, "wait", return_value=False), patch.object(
+        profiler, "_get_metadata", return_value=None
+    ):
+        result = profiler.snapshot()
+
+    assert 777 in result
+    assert result[777].stacks == {"my_app;io_schedule_[k]": 8500}
+    # Dump file must be cleaned up after snapshot
+    assert not Path(f"{profiler._output_path}.12345").exists()
+
+
+def test_offcpu_mode_selected_by_factory(tmp_path: Path) -> None:
+    state = _make_profiler_state(tmp_path)
+    user_args: UserArgs = {
+        "profiling_mode": OFFCPU_PROFILING_MODE,
+        "offcpu_mode": "enabled",
+        "offcpu_min_block_us": 1000,
+        "offcpu_max_block_us": 0,
+        "offcpu_state": "all",
+        "offcpu_path": "/usr/local/bin/offcpu",
+        "offcpu_verbose": False,
+        "frequency": 11,
+        "duration": 60,
+        "min_duration": 0,
+    }
+    with patch("gprofiler.profilers.factory.is_windows", return_value=False), patch(
+        "gprofiler.profilers.factory.get_arch", return_value="x86_64"
+    ):
+        system_profiler, process_profilers = get_profilers(user_args, profiler_state=state)
+
+    assert isinstance(system_profiler, OffCpuProfiler)
+    assert process_profilers == []
+
+
+def test_offcpu_container_nspid_python_perf_map(tmp_path: Path) -> None:
+    """Verify Python 3.12+ PYTHONPERFSUPPORT=1 /tmp/perf-<nspid>.map resolution in containers."""
+    perf_map_file = tmp_path / "perf-1.map"
+    perf_map_file.write_text(
+        "7f0000001000 40 py::execute:/app/db.py\n" "7f0000002000 40 py::get_user:/app/views.py\n",
+        encoding="utf-8",
+    )
+
+    ksym = KernelSymbolizer((0xFFFFFFFF81001000, 0xFFFFFFFF81002000), ("__schedule", "tcp_recvmsg"))
+    sym = OffCpuSymbolizer(kernel_symbolizer=ksym)
+    # Anonymous RX trampoline mapping (empty dso path), as created by CPython perf trampolines
+    sym._pid_maps[4242] = ([0x7F0000000000], [AddressMapEntry(0x7F0000000000, 0x7F0000010000, 0, "")])
+
+    real_open = open
+
+    def _fake_open(path: str, *args: object, **kwargs: object) -> object:
+        if path == "/proc/4242/root/tmp/perf-1.map":
+            return real_open(perf_map_file, *args, **kwargs)  # type: ignore[call-overload]
+        raise FileNotFoundError(path)
+
+    with patch("gprofiler.utils.offcpu_symbolizer.get_process_nspid", return_value=1), patch(
+        "builtins.open", side_effect=_fake_open
+    ):
+        raw = "4242 python3 12500 7f0000001010,7f0000002010 ffffffff81001010,ffffffff81002020\n"
+        parsed = parse_offcpu_dump(raw, symbolizer=sym, insert_dso_name=False)
+
+    assert parsed[4242] == {
+        "python3;py::get_user:/app/views.py_[p];py::execute:/app/db.py_[p];tcp_recvmsg_[k];__schedule_[k]": 12500
+    }
+
+
+def test_hwmetrics_removed_from_profile_header() -> None:
+    enrichment_options = EnrichmentOptions(
+        profile_api_version=None,
+        container_names=False,
+        application_identifiers=False,
+        application_identifier_args_filters=[],
+        application_metadata=False,
+    )
+    header = merge_profiles(
+        perf_pid_to_profiles={},
+        process_profiles={},
+        container_names_client=None,
+        enrichment_options=enrichment_options,
+        metadata={"profiling_mode": "cpu"},
+        metrics=Metrics(cpu_avg=1.0, mem_avg=2.0),
+        external_app_metadata={},
+    ).split("\n", maxsplit=1)[0]
+    parsed_header = json.loads(header[2:])
+    assert "hwmetrics" not in parsed_header
+    assert "htmlblob" not in parsed_header
+    assert parsed_header["metrics"] == {"cpu_avg": 1.0, "mem_avg": 2.0}

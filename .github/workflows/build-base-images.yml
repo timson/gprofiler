@@ -67,7 +67,7 @@ jobs:
           # Define all build args once to avoid repetition
           # All args must be passed to each build to avoid "blank base name" errors
           BUILD_ARGS="
-            --build-arg PYSPY_RUST_BUILDER_VERSION=@sha256:541a1720c1cedddae9e17b4214075bf57c20bc7b176b4bba6bce3437c44d51ef
+            --build-arg PYSPY_RUST_BUILDER_VERSION=@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915
             --build-arg RBSPY_RUST_BUILDER_VERSION=@sha256:65b63b7d003f7a492cc8e550a4830aaa1f4155b74387549a82985c8efb3d0e88
             --build-arg PERF_BUILDER_UBUNTU=@sha256:dca176c9663a7ba4c1f0e710986f5a25e672842963d95b960191e2d9f7185ebe
             --build-arg PHPSPY_BUILDER_UBUNTU=@sha256:cf31af331f38d1d7158470e095b132acd126a7180a54f263d386da88eb681d93
