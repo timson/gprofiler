@@ -226,6 +226,8 @@ def test_offcpu_profiler_command_metadata_and_snapshot(tmp_path: Path) -> None:
 
     def _fake_signal(sig: int) -> None:
         assert sig == signal.SIGUSR2
+        # Verify an in-progress .tmp file is ignored until the final renamed dump exists.
+        Path(f"{profiler._output_path}.12345.tmp").write_text("", encoding="utf-8")
         dump_file = Path(f"{profiler._output_path}.12345")
         dump_file.write_text("777 my_app 8500 - ffffffff81002010\n", encoding="utf-8")
 

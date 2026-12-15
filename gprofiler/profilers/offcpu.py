@@ -52,7 +52,6 @@ from gprofiler.utils import (
     run_process,
     start_process,
     wait_event,
-    wait_for_file_by_prefix,
 )
 from gprofiler.utils.offcpu_symbolizer import KernelSymbolizer, OffCpuSymbolizer, parse_offcpu_dump
 
@@ -258,6 +257,21 @@ class OffCpuProfiler(SystemProfilerBase):
             pass
         return None
 
+    def _wait_for_dump_file(self) -> Path:
+        prefix = f"{self._output_path}."
+        found: List[Path] = []
+
+        def _has_final_dump() -> bool:
+            matches = [p for p in glob.glob(f"{prefix}*") if not p.endswith(".tmp")]
+            if matches:
+                found.append(Path(matches[0]))
+                return True
+            return False
+
+        wait_event(self._DUMP_TIMEOUT_S, self._profiler_state.stop_event, _has_final_dump)
+        assert found
+        return found[0]
+
     def snapshot(self) -> ProcessToProfileData:
         if not self._is_running():
             logger.warning("Off-CPU eBPF profiler not running, restarting...")
@@ -271,9 +285,7 @@ class OffCpuProfiler(SystemProfilerBase):
         remove_files_by_prefix(f"{self._output_path}.")
         self._process.send_signal(self._DUMP_SIGNAL)
 
-        dump_path = wait_for_file_by_prefix(
-            f"{self._output_path}.", self._DUMP_TIMEOUT_S, self._profiler_state.stop_event
-        )
+        dump_path = self._wait_for_dump_file()
         try:
             raw_text = dump_path.read_text(encoding="utf-8", errors="replace")
         finally:

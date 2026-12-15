@@ -144,7 +144,7 @@ static int dump_counts(const char *output_prefix, int counts_fd, int stack_fd)
     char final_path[1024];
     uint64_t ts = now_ms();
 
-    int n1 = snprintf(tmp_path, sizeof(tmp_path), "%s.%llu.tmp", output_prefix, (unsigned long long)ts);
+    int n1 = snprintf(tmp_path, sizeof(tmp_path), "%s_tmp_%llu", output_prefix, (unsigned long long)ts);
     int n2 = snprintf(final_path, sizeof(final_path), "%s.%llu", output_prefix, (unsigned long long)ts);
     if (n1 < 0 || (size_t)n1 >= sizeof(tmp_path) || n2 < 0 || (size_t)n2 >= sizeof(final_path)) {
         fprintf(stderr, "output path too long\n");
