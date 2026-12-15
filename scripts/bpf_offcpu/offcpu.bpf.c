@@ -67,6 +67,13 @@ struct {
 } pid_filter SEC(".maps");
 
 struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, OFFCPU_MAX_CGROUP_FILTERS);
+    __type(key, __u64);
+    __type(value, __u8);
+} cgroup_filter SEC(".maps");
+
+struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, 65536);
     __type(key, __u32);
@@ -101,8 +108,23 @@ struct {
     __type(value, struct go_io_val);
 } go_io_start_map SEC(".maps");
 
+static __always_inline int is_cgroup_allowed(struct offcpu_cfg *cfg)
+{
+    if (cfg->cgroup_filter_mode == OFFCPU_CGROUP_FILTER_NONE)
+        return 1;
+    __u64 cg_id = bpf_get_current_cgroup_id();
+    __u8 *found = bpf_map_lookup_elem(&cgroup_filter, &cg_id);
+    if (cfg->cgroup_filter_mode == OFFCPU_CGROUP_FILTER_ALLOW)
+        return found != 0;
+    if (cfg->cgroup_filter_mode == OFFCPU_CGROUP_FILTER_DENY)
+        return found == 0;
+    return 1;
+}
+
 static __always_inline int is_tgid_allowed(struct offcpu_cfg *cfg, __u32 tgid)
 {
+    if (!is_cgroup_allowed(cfg))
+        return 0;
     if (!cfg->filter_pids)
         return 1;
     __u8 *found = bpf_map_lookup_elem(&pid_filter, &tgid);

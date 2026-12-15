@@ -159,6 +159,95 @@ static void sync_go_probes(struct offcpu_bpf *obj, const char *probes_file, bool
     fclose(fp);
 }
 
+static int cmp_u64(const void *a, const void *b)
+{
+    __u64 va = *(const __u64 *)a;
+    __u64 vb = *(const __u64 *)b;
+    return (va < vb) ? -1 : (va > vb) ? 1 : 0;
+}
+
+static void sync_cgroup_filter(int cgroup_fd, const char *filter_file, bool verbose)
+{
+    if (!filter_file || !filter_file[0] || cgroup_fd < 0)
+        return;
+
+    FILE *fp = fopen(filter_file, "r");
+    if (!fp)
+        return;
+
+    size_t cap = 256;
+    size_t count = 0;
+    __u64 *new_ids = malloc(cap * sizeof(*new_ids));
+    if (!new_ids) {
+        fclose(fp);
+        return;
+    }
+
+    char line[128];
+    while (fgets(line, sizeof(line), fp) != NULL && count < OFFCPU_MAX_CGROUP_FILTERS) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p == '\0' || *p == '\n' || *p == '#')
+            continue;
+        unsigned long long val = strtoull(p, NULL, 10);
+        if (val == 0)
+            continue;
+        if (count == cap) {
+            cap *= 2;
+            __u64 *grown = realloc(new_ids, cap * sizeof(*new_ids));
+            if (!grown)
+                break;
+            new_ids = grown;
+        }
+        new_ids[count++] = (__u64)val;
+    }
+    fclose(fp);
+
+    if (count > 1)
+        qsort(new_ids, count, sizeof(*new_ids), cmp_u64);
+
+    /* Insert all current IDs first so there is zero blind window. */
+    __u8 one = 1;
+    for (size_t i = 0; i < count; i++) {
+        bpf_map_update_elem(cgroup_fd, &new_ids[i], &one, BPF_ANY);
+    }
+
+    /* Collect stale keys and remove them from the map. */
+    size_t stale_cap = 256;
+    size_t stale_count = 0;
+    __u64 *stale = malloc(stale_cap * sizeof(*stale));
+    if (stale) {
+        __u64 key = 0;
+        __u64 next_key = 0;
+        __u64 *prev = NULL;
+        while (bpf_map_get_next_key(cgroup_fd, prev, &next_key) == 0) {
+            bool keep = (count > 0 && bsearch(&next_key, new_ids, count, sizeof(*new_ids), cmp_u64) != NULL);
+            if (!keep) {
+                if (stale_count == stale_cap) {
+                    stale_cap *= 2;
+                    __u64 *grown = realloc(stale, stale_cap * sizeof(*stale));
+                    if (!grown)
+                        break;
+                    stale = grown;
+                }
+                stale[stale_count++] = next_key;
+            }
+            key = next_key;
+            prev = &key;
+        }
+        for (size_t i = 0; i < stale_count; i++) {
+            bpf_map_delete_elem(cgroup_fd, &stale[i]);
+        }
+        free(stale);
+    }
+
+    if (verbose) {
+        fprintf(stderr, "synced cgroup filter map: %zu active cgroups (%zu removed)\n", count, stale_count);
+    }
+    free(new_ids);
+}
+
 static volatile sig_atomic_t g_stop = 0;
 static volatile sig_atomic_t g_dump = 0;
 
@@ -358,6 +447,7 @@ static void usage(const char *prog)
     fprintf(stderr,
             "Usage: %s --output <path> [--min-block-us <us>] [--max-block-us <us>]\n"
             "          [--state <all|uninterruptible|interruptible|running>] [--pid <p1,p2,...>]\n"
+            "          [--cgroup-filter-file <path>] [--cgroup-filter-mode <none|allow|deny>]\n"
             "          [--go-probes-file <path>] [--duration <sec>] [--verbose]\n",
             prog);
 }
@@ -369,6 +459,8 @@ int main(int argc, char **argv)
     uint64_t max_block_us = 0;
     __u32 state_mask = OFFCPU_STATE_ALL;
     const char *pids_arg = NULL;
+    const char *cgroup_filter_file = NULL;
+    __u32 cgroup_filter_mode = OFFCPU_CGROUP_FILTER_NONE;
     const char *go_probes_file = NULL;
     int duration_s = 0;
     bool verbose = false;
@@ -380,6 +472,8 @@ int main(int argc, char **argv)
         {"max-block-us", required_argument, 0, 'M'},
         {"state", required_argument, 0, 's'},
         {"pid", required_argument, 0, 'p'},
+        {"cgroup-filter-file", required_argument, 0, 'c'},
+        {"cgroup-filter-mode", required_argument, 0, 'C'},
         {"go-probes-file", required_argument, 0, 'g'},
         {"duration", required_argument, 0, 'd'},
         {"verbose", no_argument, 0, 'v'},
@@ -387,7 +481,7 @@ int main(int argc, char **argv)
     };
 
     int opt;
-    while ((opt = getopt_long(argc, argv, "o:m:M:s:p:g:d:v", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "o:m:M:s:p:c:C:g:d:v", long_opts, NULL)) != -1) {
         switch (opt) {
         case 'o':
             output_path = optarg;
@@ -407,6 +501,21 @@ int main(int argc, char **argv)
             break;
         case 'p':
             pids_arg = optarg;
+            break;
+        case 'c':
+            cgroup_filter_file = optarg;
+            break;
+        case 'C':
+            if (strcmp(optarg, "none") == 0)
+                cgroup_filter_mode = OFFCPU_CGROUP_FILTER_NONE;
+            else if (strcmp(optarg, "allow") == 0)
+                cgroup_filter_mode = OFFCPU_CGROUP_FILTER_ALLOW;
+            else if (strcmp(optarg, "deny") == 0)
+                cgroup_filter_mode = OFFCPU_CGROUP_FILTER_DENY;
+            else {
+                fprintf(stderr, "invalid --cgroup-filter-mode value: %s\n", optarg);
+                return 2;
+            }
             break;
         case 'g':
             go_probes_file = optarg;
@@ -446,11 +555,16 @@ int main(int argc, char **argv)
         goto cleanup;
     }
 
+    if (cgroup_filter_file != NULL && cgroup_filter_mode == OFFCPU_CGROUP_FILTER_NONE)
+        cgroup_filter_mode = OFFCPU_CGROUP_FILTER_ALLOW;
+
     struct offcpu_cfg cfg = {
         .min_block_ns = min_block_us * 1000ULL,
         .max_block_ns = max_block_us * 1000ULL,
         .state_mask = state_mask,
         .filter_pids = pids_arg != NULL ? 1U : 0U,
+        .cgroup_filter_mode = cgroup_filter_mode,
+        ._pad = 0,
     };
 
     if (pids_arg != NULL) {
@@ -468,6 +582,11 @@ int main(int argc, char **argv)
                 bpf_map_update_elem(pid_fd, &pid, &one, BPF_ANY);
         }
         free(copy);
+    }
+
+    int cgroup_fd = bpf_map__fd(obj->maps.cgroup_filter);
+    if (cgroup_filter_mode != OFFCPU_CGROUP_FILTER_NONE && cgroup_filter_file != NULL) {
+        sync_cgroup_filter(cgroup_fd, cgroup_filter_file, verbose);
     }
 
     __u32 zero = 0;
@@ -525,6 +644,8 @@ int main(int argc, char **argv)
                 g_dump = 0;
                 if (dump_counts(output_path, counts_fd, stack_fd) != 0)
                     fprintf(stderr, "warning: failed to dump offcpu counts\n");
+                if (cgroup_filter_mode != OFFCPU_CGROUP_FILTER_NONE && cgroup_filter_file != NULL)
+                    sync_cgroup_filter(cgroup_fd, cgroup_filter_file, verbose);
                 sync_go_probes(obj, go_probes_file, verbose);
             }
         }

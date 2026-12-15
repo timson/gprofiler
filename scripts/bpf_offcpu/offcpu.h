@@ -19,7 +19,13 @@
 #define OFFCPU_TASK_COMM_LEN 16
 #define OFFCPU_MAX_STACK_DEPTH 127
 #define OFFCPU_MAX_PID_FILTERS 1024
-#define OFFCPU_MAX_GO_BINARIES 64
+#define OFFCPU_MAX_CGROUP_FILTERS 4096
+#define OFFCPU_MAX_GO_BINARIES 16
+
+/* Cgroup v2 filtering modes for offcpu_cfg.cgroup_filter_mode. */
+#define OFFCPU_CGROUP_FILTER_NONE  0U /* no cgroup filtering */
+#define OFFCPU_CGROUP_FILTER_ALLOW 1U /* ONLY profile tasks whose cgroup_id is in cgroup_filter */
+#define OFFCPU_CGROUP_FILTER_DENY  2U /* SKIP tasks whose cgroup_id is in cgroup_filter */
 
 /* Bitmask of task states captured when a thread leaves the CPU. */
 #define OFFCPU_STATE_RUNNING         (1U << 0) /* TASK_RUNNING (0): preempted / runqueue wait */
@@ -38,7 +44,9 @@ struct offcpu_cfg {
     __u64 min_block_ns;
     __u64 max_block_ns; /* 0 = unlimited */
     __u32 state_mask;
-    __u32 filter_pids;  /* 1 = only profile TGIDs present in pid_filter map */
+    __u32 filter_pids;        /* 1 = only profile TGIDs present in pid_filter map */
+    __u32 cgroup_filter_mode; /* OFFCPU_CGROUP_FILTER_* */
+    __u32 _pad;
 };
 
 struct offcpu_start_val {

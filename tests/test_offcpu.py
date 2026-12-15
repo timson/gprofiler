@@ -243,8 +243,10 @@ def test_offcpu_profiler_command_metadata_and_snapshot(tmp_path: Path) -> None:
     profiler._kernel_symbolizer = KernelSymbolizer((0xFFFFFFFF81002000,), ("io_schedule",))
 
     with patch.object(state.stop_event, "wait", return_value=False), patch.object(
-        profiler, "_refresh_go_probes_file", return_value=0
-    ), patch.object(profiler, "_discover_python_processes", return_value=[]):
+        profiler, "_refresh_cgroup_filter_file"
+    ), patch.object(profiler, "_refresh_go_probes_file", return_value=0), patch.object(
+        profiler, "_discover_python_processes", return_value=[]
+    ):
         result = profiler.snapshot()
 
     assert 777 in result
@@ -263,7 +265,11 @@ def test_offcpu_mode_selected_by_factory(tmp_path: Path) -> None:
         "offcpu_state": "all",
         "offcpu_categorize": True,
         "offcpu_filter": "all",
-        "offcpu_go_io": True,
+        "offcpu_scope": "auto",
+        "offcpu_include_namespaces": None,
+        "offcpu_exclude_namespaces": "kube-system,gke-system",
+        "offcpu_go_io": False,
+        "offcpu_go_io_namespaces": None,
         "offcpu_python": True,
         "offcpu_path": "/usr/local/bin/offcpu",
         "offcpu_verbose": False,
@@ -594,3 +600,96 @@ def test_python_asyncio_offcpu_sampler_end_to_end(tmp_path: Path) -> None:
     combined = "\n".join(p.read_text(encoding="utf-8") for p in col_files)
     parsed = parse_asyncio_offcpu_text(combined, comm="python", categorize=True, filter_spec="no-idle")
     assert any("_wait_for_io" in stack and "[wait:py_async_lock]" in stack for stack in parsed)
+
+
+def test_cgroup_discovery_system_exclusions_and_k8s_policy(tmp_path: Path) -> None:
+    from gprofiler.utils.cgroup_discovery import (
+        DEFAULT_EXCLUDED_K8S_NAMESPACES,
+        CgroupDiscoveryResult,
+        K8sPodInfo,
+        evaluate_k8s_pod_policy,
+        extract_pod_uid_from_cgroup_path,
+        is_system_daemon_comm,
+        parse_cgroup_v2_path_from_text,
+    )
+
+    # 1) Critical container runtime & node daemons must always be excluded.
+    for daemon in (
+        "containerd",
+        "containerd-shim",
+        "containerd-shim-runc-v2",
+        "kubelet",
+        "dockerd",
+        "runc",
+        "k3s",
+        "kube-proxy",
+        "systemd-journald",
+        "gke-metadata-se",
+        "gprofiler",
+    ):
+        assert is_system_daemon_comm(daemon) is True
+    for app in ("python", "demo-app", "mass", "traefik", "clickhouse-serv", "pirindb"):
+        assert is_system_daemon_comm(app) is False
+
+    # 2) Pod UID extraction across systemd and cgroupfs layouts.
+    systemd_cg = (
+        "/kubepods.slice/kubepods-burstable.slice/"
+        "kubepods-burstable-pod12345678_1234_5678_9abc_def012345678.slice/cri-containerd-abcd.scope"
+    )
+    cgroupfs_cg = "/kubepods/burstable/pod12345678-1234-5678-9abc-def012345678/abcdef1234"
+    assert extract_pod_uid_from_cgroup_path(systemd_cg) == "12345678-1234-5678-9abc-def012345678"
+    assert extract_pod_uid_from_cgroup_path(cgroupfs_cg) == "12345678-1234-5678-9abc-def012345678"
+    assert extract_pod_uid_from_cgroup_path("/system.slice/containerd.service") is None
+    assert parse_cgroup_v2_path_from_text("0::/kubepods.slice/foo.scope\n") == "/kubepods.slice/foo.scope"
+
+    # 3) K8s pod policy: hostPID always blocked, kube-system/gke-system excluded, annotations respected.
+    hostpid_pod = K8sPodInfo("u1", "default", "node-agent", host_pid=True, annotations={"gprofiler.io/offcpu": "true"})
+    assert evaluate_k8s_pod_policy(
+        hostpid_pod,
+        include_namespaces=set(),
+        exclude_namespaces=set(DEFAULT_EXCLUDED_K8S_NAMESPACES),
+        go_io_namespaces=set(),
+    ) == (False, False)
+
+    gke_sys_pod = K8sPodInfo("u2", "gke-system", "gke-metrics", host_pid=False)
+    assert evaluate_k8s_pod_policy(
+        gke_sys_pod,
+        include_namespaces=set(),
+        exclude_namespaces=set(DEFAULT_EXCLUDED_K8S_NAMESPACES),
+        go_io_namespaces=set(),
+    ) == (False, False)
+
+    user_pod = K8sPodInfo("u3", "payments", "checkout-api", host_pid=False)
+    assert evaluate_k8s_pod_policy(
+        user_pod,
+        include_namespaces=set(),
+        exclude_namespaces=set(DEFAULT_EXCLUDED_K8S_NAMESPACES),
+        go_io_namespaces={"orders"},
+    ) == (True, False)
+    assert evaluate_k8s_pod_policy(
+        user_pod, include_namespaces={"payments"}, exclude_namespaces=set(), go_io_namespaces={"payments"}
+    ) == (True, True)
+
+    opted_out_pod = K8sPodInfo(
+        "u4", "payments", "noisy-job", host_pid=False, annotations={"gprofiler.io/offcpu": "false"}
+    )
+    assert evaluate_k8s_pod_policy(
+        opted_out_pod, include_namespaces={"payments"}, exclude_namespaces=set(), go_io_namespaces=set()
+    ) == (False, False)
+
+    # 4) OffCpuProfiler defaults: go_io is opt-in (False), cgroup allowlist flags emitted when cgroup v2 active.
+    state = _make_profiler_state(tmp_path)
+    profiler = OffCpuProfiler(frequency=11, duration=10, profiler_state=state, offcpu_path="/usr/local/bin/offcpu")
+    assert profiler._go_io is False
+    profiler._last_discovery = CgroupDiscoveryResult(
+        scope="k8s-workloads",
+        filter_mode="allow",
+        cgroup_ids={101, 202},
+        go_io_cgroup_ids={101},
+        k8s_api_used=True,
+        cgroup_v2_available=True,
+    )
+    cmd = profiler._build_command()
+    assert "--cgroup-filter-file" in cmd
+    assert "--cgroup-filter-mode" in cmd and "allow" in cmd
+    assert "--go-probes-file" not in cmd
