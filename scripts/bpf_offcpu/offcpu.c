@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -32,6 +33,131 @@
 #include <bpf/libbpf.h>
 #include "offcpu.h"
 #include "offcpu.skel.h"
+
+struct go_attached_binary {
+    dev_t dev;
+    ino_t ino;
+    struct bpf_link *links[5];
+};
+
+static struct go_attached_binary g_go_binaries[OFFCPU_MAX_GO_BINARIES];
+static size_t g_go_binary_count = 0;
+
+static void destroy_go_links(void)
+{
+    for (size_t i = 0; i < g_go_binary_count; i++) {
+        for (int j = 0; j < 5; j++) {
+            if (g_go_binaries[i].links[j]) {
+                bpf_link__destroy(g_go_binaries[i].links[j]);
+                g_go_binaries[i].links[j] = NULL;
+            }
+        }
+    }
+    g_go_binary_count = 0;
+}
+
+static bool is_go_binary_attached(dev_t dev, ino_t ino)
+{
+    for (size_t i = 0; i < g_go_binary_count; i++) {
+        if (g_go_binaries[i].dev == dev && g_go_binaries[i].ino == ino)
+            return true;
+    }
+    return false;
+}
+
+static void sync_go_probes(struct offcpu_bpf *obj, const char *probes_file, bool verbose)
+{
+    if (!probes_file || !probes_file[0])
+        return;
+
+    FILE *fp = fopen(probes_file, "r");
+    if (!fp)
+        return;
+
+    char line[4096];
+    while (fgets(line, sizeof(line), fp) != NULL && g_go_binary_count < OFFCPU_MAX_GO_BINARIES) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+            line[--len] = '\0';
+        if (len == 0 || line[0] == '#')
+            continue;
+
+        char *saveptr = NULL;
+        char *bin_path = strtok_r(line, "\t", &saveptr);
+        char *s_block = strtok_r(NULL, "\t", &saveptr);
+        char *s_commit = strtok_r(NULL, "\t", &saveptr);
+        char *s_ready = strtok_r(NULL, "\t", &saveptr);
+        char *s_deadline = strtok_r(NULL, "\t", &saveptr);
+        char *s_unblock = strtok_r(NULL, "\t", &saveptr);
+        if (!bin_path || !s_block || !s_commit || !s_ready)
+            continue;
+
+        unsigned long long off_block = strtoull(s_block, NULL, 16);
+        unsigned long long off_commit = strtoull(s_commit, NULL, 16);
+        unsigned long long off_ready = strtoull(s_ready, NULL, 16);
+        unsigned long long off_deadline = s_deadline ? strtoull(s_deadline, NULL, 16) : 0ULL;
+        unsigned long long off_unblock = s_unblock ? strtoull(s_unblock, NULL, 16) : 0ULL;
+        if (off_block == 0 || off_commit == 0 || off_ready == 0)
+            continue;
+
+        struct stat st;
+        if (stat(bin_path, &st) != 0)
+            continue;
+        if (is_go_binary_attached(st.st_dev, st.st_ino))
+            continue;
+
+        struct bpf_link *l_block =
+            bpf_program__attach_uprobe(obj->progs.handle_go_netpollblock, false, -1, bin_path, (size_t)off_block);
+        struct bpf_link *l_commit =
+            bpf_program__attach_uprobe(obj->progs.handle_go_netpollblockcommit, false, -1, bin_path, (size_t)off_commit);
+        struct bpf_link *l_ready =
+            bpf_program__attach_uprobe(obj->progs.handle_go_netpollready, false, -1, bin_path, (size_t)off_ready);
+
+        if (libbpf_get_error(l_block) || libbpf_get_error(l_commit) || libbpf_get_error(l_ready)) {
+            if (verbose)
+                fprintf(stderr, "warning: failed to attach Go netpoll uprobes to %s\n", bin_path);
+            if (!libbpf_get_error(l_block))
+                bpf_link__destroy(l_block);
+            if (!libbpf_get_error(l_commit))
+                bpf_link__destroy(l_commit);
+            if (!libbpf_get_error(l_ready))
+                bpf_link__destroy(l_ready);
+            continue;
+        }
+
+        struct bpf_link *l_deadline = NULL;
+        if (off_deadline != 0) {
+            struct bpf_link *tmp = bpf_program__attach_uprobe(
+                obj->progs.handle_go_netpollunblock_pd, false, -1, bin_path, (size_t)off_deadline);
+            if (!libbpf_get_error(tmp))
+                l_deadline = tmp;
+        }
+
+        struct bpf_link *l_unblock = NULL;
+        if (off_unblock != 0) {
+            struct bpf_link *tmp = bpf_program__attach_uprobe(
+                obj->progs.handle_go_netpollunblock_pd, false, -1, bin_path, (size_t)off_unblock);
+            if (!libbpf_get_error(tmp))
+                l_unblock = tmp;
+        }
+
+        struct go_attached_binary *slot = &g_go_binaries[g_go_binary_count++];
+        slot->dev = st.st_dev;
+        slot->ino = st.st_ino;
+        slot->links[0] = l_block;
+        slot->links[1] = l_commit;
+        slot->links[2] = l_ready;
+        slot->links[3] = l_deadline;
+        slot->links[4] = l_unblock;
+
+        if (verbose) {
+            fprintf(stderr, "attached Go netpoll uprobes to %s (block=0x%llx commit=0x%llx ready=0x%llx)\n",
+                    bin_path, off_block, off_commit, off_ready);
+        }
+    }
+
+    fclose(fp);
+}
 
 static volatile sig_atomic_t g_stop = 0;
 static volatile sig_atomic_t g_dump = 0;
@@ -198,7 +324,13 @@ static int dump_counts(const char *output_prefix, int counts_fd, int stack_fd)
                 fprintf(fp, "%u %s %llu ", keys[i].tgid, comm, (unsigned long long)total_us);
                 write_stack_ips(fp, stack_fd, keys[i].user_stack_id);
                 fputc(' ', fp);
-                write_stack_ips(fp, stack_fd, keys[i].kernel_stack_id);
+                if (keys[i].reason == OFFCPU_REASON_GO_NET_READ) {
+                    fputs("@go_net_read", fp);
+                } else if (keys[i].reason == OFFCPU_REASON_GO_NET_WRITE) {
+                    fputs("@go_net_write", fp);
+                } else {
+                    write_stack_ips(fp, stack_fd, keys[i].kernel_stack_id);
+                }
                 fputc('\n', fp);
             }
         }
@@ -226,7 +358,7 @@ static void usage(const char *prog)
     fprintf(stderr,
             "Usage: %s --output <path> [--min-block-us <us>] [--max-block-us <us>]\n"
             "          [--state <all|uninterruptible|interruptible|running>] [--pid <p1,p2,...>]\n"
-            "          [--duration <sec>] [--verbose]\n",
+            "          [--go-probes-file <path>] [--duration <sec>] [--verbose]\n",
             prog);
 }
 
@@ -237,8 +369,10 @@ int main(int argc, char **argv)
     uint64_t max_block_us = 0;
     __u32 state_mask = OFFCPU_STATE_ALL;
     const char *pids_arg = NULL;
+    const char *go_probes_file = NULL;
     int duration_s = 0;
     bool verbose = false;
+    struct bpf_link *sched_link = NULL;
 
     static struct option long_opts[] = {
         {"output", required_argument, 0, 'o'},
@@ -246,13 +380,14 @@ int main(int argc, char **argv)
         {"max-block-us", required_argument, 0, 'M'},
         {"state", required_argument, 0, 's'},
         {"pid", required_argument, 0, 'p'},
+        {"go-probes-file", required_argument, 0, 'g'},
         {"duration", required_argument, 0, 'd'},
         {"verbose", no_argument, 0, 'v'},
         {0, 0, 0, 0},
     };
 
     int opt;
-    while ((opt = getopt_long(argc, argv, "o:m:M:s:p:d:v", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "o:m:M:s:p:g:d:v", long_opts, NULL)) != -1) {
         switch (opt) {
         case 'o':
             output_path = optarg;
@@ -272,6 +407,9 @@ int main(int argc, char **argv)
             break;
         case 'p':
             pids_arg = optarg;
+            break;
+        case 'g':
+            go_probes_file = optarg;
             break;
         case 'd':
             duration_s = atoi(optarg);
@@ -340,11 +478,15 @@ int main(int argc, char **argv)
         goto cleanup;
     }
 
-    err = offcpu_bpf__attach(obj);
-    if (err) {
-        fprintf(stderr, "failed to attach offcpu BPF program: %d\n", err);
+    sched_link = bpf_program__attach(obj->progs.handle_sched_switch);
+    if (libbpf_get_error(sched_link)) {
+        err = (int)libbpf_get_error(sched_link);
+        sched_link = NULL;
+        fprintf(stderr, "failed to attach offcpu sched_switch tracepoint: %d\n", err);
         goto cleanup;
     }
+
+    sync_go_probes(obj, go_probes_file, verbose);
 
     struct sigaction sa_stop = {0};
     sa_stop.sa_handler = handle_stop;
@@ -383,6 +525,7 @@ int main(int argc, char **argv)
                 g_dump = 0;
                 if (dump_counts(output_path, counts_fd, stack_fd) != 0)
                     fprintf(stderr, "warning: failed to dump offcpu counts\n");
+                sync_go_probes(obj, go_probes_file, verbose);
             }
         }
     }
@@ -390,6 +533,9 @@ int main(int argc, char **argv)
     unlink(output_path);
 
 cleanup:
+    destroy_go_links();
+    if (sched_link)
+        bpf_link__destroy(sched_link);
     offcpu_bpf__destroy(obj);
     return err != 0 ? 1 : 0;
 }

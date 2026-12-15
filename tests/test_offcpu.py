@@ -35,12 +35,14 @@ from gprofiler.utils.offcpu_symbolizer import (
     KernelSymbolizer,
     OffCpuSymbolizer,
     batch_resolve_elf64_symbols,
+    classify_offcpu_stack,
     parse_elf64_index,
     parse_elf64_symbols,
     parse_kallsyms_text,
     parse_offcpu_dump,
     parse_perf_map_text,
     parse_proc_maps_text,
+    should_keep_offcpu_category,
 )
 
 
@@ -238,12 +240,12 @@ def test_offcpu_profiler_command_metadata_and_snapshot(tmp_path: Path) -> None:
     profiler._kernel_symbolizer = KernelSymbolizer((0xFFFFFFFF81002000,), ("io_schedule",))
 
     with patch.object(state.stop_event, "wait", return_value=False), patch.object(
-        profiler, "_get_metadata", return_value=None
+        profiler, "_refresh_go_probes_file", return_value=0
     ):
         result = profiler.snapshot()
 
     assert 777 in result
-    assert result[777].stacks == {"my_app;io_schedule_[k]": 8500}
+    assert result[777].stacks == {"my_app;[io:disk];io_schedule_[k]": 8500}
     # Dump file must be cleaned up after snapshot
     assert not Path(f"{profiler._output_path}.12345").exists()
 
@@ -256,6 +258,9 @@ def test_offcpu_mode_selected_by_factory(tmp_path: Path) -> None:
         "offcpu_min_block_us": 1000,
         "offcpu_max_block_us": 0,
         "offcpu_state": "all",
+        "offcpu_categorize": True,
+        "offcpu_filter": "all",
+        "offcpu_go_io": True,
         "offcpu_path": "/usr/local/bin/offcpu",
         "offcpu_verbose": False,
         "frequency": 11,
@@ -407,3 +412,108 @@ def test_streaming_elf64_batch_resolve_and_gopclntab_seek(tmp_path: Path) -> Non
     raw = "99 cpp_app 4200 555555555020,555555555140 ffffffff81001010\n"
     parsed = parse_offcpu_dump(raw, symbolizer=sym, insert_dso_name=False)
     assert parsed[99] == {"cpp_app;handle_request;mycrate::db::query;__schedule_[k]": 4200}
+
+
+def test_offcpu_io_categorization_filtering_and_go_netpoll_tags() -> None:
+    assert classify_offcpu_stack(["vfs_read_[k]", "ext4_file_read_iter_[k]", "io_schedule_[k]"]) == ("[io:disk]", "io")
+    assert classify_offcpu_stack(["__sys_recvfrom_[k]", "tcp_recvmsg_[k]", "__schedule_[k]"]) == ("[io:network]", "io")
+    assert classify_offcpu_stack(["vfs_read_[k]", "pipe_read_[k]", "__schedule_[k]"]) == ("[io:pipe]", "io")
+    assert classify_offcpu_stack(["do_futex_[k]", "futex_wait_queue_[k]"]) == ("[wait:lock]", "lock")
+    assert classify_offcpu_stack(["do_epoll_wait_[k]", "ep_poll_[k]"]) == ("[wait:epoll]", "idle")
+    assert classify_offcpu_stack(["hrtimer_nanosleep_[k]", "__schedule_[k]"]) == ("[wait:sleep]", "idle")
+    assert classify_offcpu_stack(["vfs_write_[k]", "__schedule_[k]"]) == ("[io:vfs]", "io")
+    assert classify_offcpu_stack([], bpf_reason_tag="@go_net_read") == ("[io:go_net_read]", "io")
+    assert classify_offcpu_stack([], bpf_reason_tag="@go_net_write") == ("[io:go_net_write]", "io")
+
+    assert should_keep_offcpu_category("[io:disk]", "io", "no-idle") is True
+    assert should_keep_offcpu_category("[wait:epoll]", "idle", "no-idle") is False
+    assert should_keep_offcpu_category("[io:go_net_read]", "io", "io") is True
+    assert should_keep_offcpu_category("[io:go_net_read]", "io", "go") is True
+    assert should_keep_offcpu_category("[wait:lock]", "lock", "io") is False
+    assert should_keep_offcpu_category("[wait:lock]", "lock", "io,lock") is True
+
+    ksym = KernelSymbolizer(
+        addrs=(0xFFFFFFFF81001000, 0xFFFFFFFF81002000, 0xFFFFFFFF81003000),
+        names=("io_schedule", "do_epoll_wait", "futex_wait_queue"),
+    )
+    sym = OffCpuSymbolizer(kernel_symbolizer=ksym)
+    sym._pid_maps[7] = (
+        [0x401000],
+        [AddressMapEntry(0x401000, 0x405000, 0x1000, "/app/gosvc")],
+    )
+    sym._dso_symtabs[(7, "/app/gosvc")] = ElfSymbolTable(
+        starts=(0x401000, 0x401100),
+        ends=(0x401100, 0x401200),
+        names=("runtime.netpollblock", "main.queryDB"),
+        is_pie=False,
+        exec_vaddr_minus_offset=0,
+    )
+
+    raw = (
+        "7 gosvc 10000 401010,401120 @go_net_read\n"
+        "7 gosvc 5000 - ffffffff81001010\n"
+        "7 gosvc 90000 - ffffffff81002010\n"
+        "7 gosvc 3000 - ffffffff81003010\n"
+    )
+    all_cat = parse_offcpu_dump(raw, symbolizer=sym, categorize=True, filter_spec="all")
+    assert all_cat[7] == {
+        "gosvc;[io:go_net_read];main.queryDB;runtime.netpollblock": 10000,
+        "gosvc;[io:disk];io_schedule_[k]": 5000,
+        "gosvc;[wait:epoll];do_epoll_wait_[k]": 90000,
+        "gosvc;[wait:lock];futex_wait_queue_[k]": 3000,
+    }
+
+    io_only = parse_offcpu_dump(raw, symbolizer=sym, categorize=True, filter_spec="io")
+    assert io_only[7] == {
+        "gosvc;[io:go_net_read];main.queryDB;runtime.netpollblock": 10000,
+        "gosvc;[io:disk];io_schedule_[k]": 5000,
+    }
+
+    no_idle = parse_offcpu_dump(raw, symbolizer=sym, categorize=True, filter_spec="no-idle")
+    assert "gosvc;[wait:epoll];do_epoll_wait_[k]" not in no_idle[7]
+    assert no_idle[7]["gosvc;[wait:lock];futex_wait_queue_[k]"] == 3000
+
+
+def test_find_go_symbol_file_offsets_in_stripped_go120_elf(tmp_path: Path) -> None:
+    from gprofiler.utils.go_symbols import find_go_symbol_file_offsets
+    from tests.test_native_and_python_improvements import _build_synthetic_gopclntab_v120
+
+    funcs = [
+        (0x401000, 0x401080, "runtime.netpollblock"),
+        (0x401080, 0x4010C0, "runtime.netpollblockcommit"),
+        (0x4010C0, 0x401180, "runtime.netpollready"),
+        (0x401180, 0x401200, "main.main"),
+    ]
+    pclntab = _build_synthetic_gopclntab_v120(0x401000, funcs)
+    shstrtab = b"\x00.text\x00.gopclntab\x00.shstrtab\x00"
+
+    ehdr_size = 64
+    phdr_size = 56
+    phoff = ehdr_size
+    pcln_off = phoff + phdr_size
+    shstr_off = pcln_off + len(pclntab)
+    shoff = shstr_off + len(shstrtab)
+
+    ehdr = bytearray(ehdr_size)
+    ehdr[0:4] = b"\x7fELF"
+    ehdr[4] = 2
+    ehdr[5] = 1
+    ehdr[6] = 1
+    struct.pack_into("<HHIQQQIHHHHHH", ehdr, 16, 2, 62, 1, 0x401000, phoff, shoff, 0, ehdr_size, phdr_size, 1, 64, 4, 3)
+
+    # PT_LOAD executable segment: vaddr 0x401000 -> file offset 0x1000
+    phdr = struct.pack("<IIQQQQQQ", 1, 5, 0x1000, 0x401000, 0, 0x2000, 0x2000, 0x1000)
+    sh_null = bytes(64)
+    sh_text = struct.pack("<IIQQQQIIQQ", 1, 1, 6, 0x401000, 0x1000, 0x200, 0, 0, 16, 0)
+    sh_pcln = struct.pack("<IIQQQQIIQQ", 7, 1, 2, 0x500000, pcln_off, len(pclntab), 0, 0, 8, 0)
+    sh_shstr = struct.pack("<IIQQQQIIQQ", 18, 3, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0)
+
+    elf_path = tmp_path / "go120_svc"
+    elf_path.write_bytes(bytes(ehdr) + phdr + pclntab + shstrtab + sh_null + sh_text + sh_pcln + sh_shstr)
+
+    offsets = find_go_symbol_file_offsets(str(elf_path))
+    assert offsets == {
+        "runtime.netpollblock": 0x1000,
+        "runtime.netpollblockcommit": 0x1080,
+        "runtime.netpollready": 0x10C0,
+    }

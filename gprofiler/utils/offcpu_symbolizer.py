@@ -787,19 +787,238 @@ class OffCpuSymbolizer:
         return self._kernel.resolve(ip)
 
 
+_DISK_IO_PREFIXES = (
+    "io_schedule",
+    "blk_mq_",
+    "submit_bio",
+    "blk_queue_",
+    "nvme_",
+    "scsi_",
+    "ext4_",
+    "xfs_",
+    "btrfs_",
+    "zfs_",
+    "zpl_",
+    "zio_",
+    "nfs_",
+    "fuse_",
+    "folio_wait_",
+    "wait_on_page_",
+    "filemap_",
+    "vfs_fsync",
+    "do_fsync",
+    "ksys_sync",
+    "__x64_sys_fsync",
+    "__x64_sys_fdatasync",
+    "__arm64_sys_fsync",
+    "__arm64_sys_fdatasync",
+    "iomap_",
+    "dio_",
+    "direct_io",
+    "bdev_",
+    "jbd2_",
+)
+
+_NET_IO_PREFIXES = (
+    "tcp_recvmsg",
+    "tcp_sendmsg",
+    "tcp_connect",
+    "tcp_poll",
+    "tcp_cleanup_rbuf",
+    "sk_wait_data",
+    "sk_stream_wait_memory",
+    "inet_csk_accept",
+    "inet_stream_connect",
+    "sock_recvmsg",
+    "sock_sendmsg",
+    "__sys_recvfrom",
+    "__sys_sendto",
+    "__sys_recvmsg",
+    "__sys_sendmsg",
+    "__sys_accept",
+    "__sys_connect",
+    "unix_stream_read_generic",
+    "unix_dgram_recvmsg",
+    "udp_recvmsg",
+    "skb_wait_for_more_packets",
+    "netlink_",
+)
+
+_PIPE_IO_PREFIXES = (
+    "pipe_read",
+    "pipe_write",
+    "pipe_wait",
+)
+
+_LOCK_WAIT_PREFIXES = (
+    "futex_wait",
+    "__futex_wait",
+    "futex_lock_pi",
+    "do_futex",
+    "rwsem_down_",
+    "mutex_lock",
+    "__mutex_lock",
+    "osq_lock",
+    "semtimedop",
+    "flock",
+)
+
+_EPOLL_IDLE_PREFIXES = (
+    "do_epoll_wait",
+    "ep_poll",
+    "do_sys_poll",
+    "do_poll",
+    "core_sys_select",
+    "do_select",
+    "do_pselect",
+    "eventfd_read",
+    "inotify_read",
+    "signalfd_read",
+    "timerfd_read",
+)
+
+_SLEEP_IDLE_PREFIXES = (
+    "hrtimer_nanosleep",
+    "do_nanosleep",
+    "common_nsleep",
+    "schedule_hrtimeout",
+    "clock_nanosleep",
+    "do_wait",
+    "kernel_wait4",
+    "sigsuspend",
+    "rt_sigtimedwait",
+    "pause",
+)
+
+_VFS_IO_PREFIXES = (
+    "vfs_read",
+    "vfs_write",
+    "ksys_read",
+    "ksys_write",
+    "ksys_pread64",
+    "ksys_pwrite64",
+    "do_readv",
+    "do_writev",
+    "io_uring_",
+    "io_cqring_wait",
+)
+
+_PREEMPT_PREFIXES = (
+    "__cond_resched",
+    "preempt_schedule",
+    "irqentry_exit_to_user_mode",
+    "exit_to_user_mode_loop",
+)
+
+_BPF_REASON_TAGS: Dict[str, Tuple[str, str]] = {
+    "@go_net_read": ("[io:go_net_read]", "io"),
+    "@go_net_write": ("[io:go_net_write]", "io"),
+}
+
+
+def classify_offcpu_stack(
+    kernel_frames: Sequence[str],
+    bpf_reason_tag: Optional[str] = None,
+) -> Tuple[str, str]:
+    """
+    Classify an off-CPU stack into `(category_frame_label, group)`.
+
+    Groups: `"io"`, `"lock"`, `"idle"`, `"preempt"`, `"other"`.
+    """
+    if bpf_reason_tag is not None:
+        mapped = _BPF_REASON_TAGS.get(bpf_reason_tag)
+        if mapped is not None:
+            return mapped
+        return (f"[wait:{bpf_reason_tag.lstrip('@')}]", "other")
+
+    stripped_frames = [f[:-4] if f.endswith("_[k]") else f for f in kernel_frames]
+
+    # Check most specific categories first so e.g. vfs_read -> pipe_read or ext4/tcp classifies accurately.
+    for frame in stripped_frames:
+        if frame.startswith(_DISK_IO_PREFIXES):
+            return ("[io:disk]", "io")
+    for frame in stripped_frames:
+        if frame.startswith(_NET_IO_PREFIXES):
+            return ("[io:network]", "io")
+    for frame in stripped_frames:
+        if frame.startswith(_PIPE_IO_PREFIXES):
+            return ("[io:pipe]", "io")
+    for frame in stripped_frames:
+        if frame.startswith(_LOCK_WAIT_PREFIXES):
+            return ("[wait:lock]", "lock")
+    for frame in stripped_frames:
+        if frame.startswith(_EPOLL_IDLE_PREFIXES):
+            return ("[wait:epoll]", "idle")
+    for frame in stripped_frames:
+        if frame.startswith(_SLEEP_IDLE_PREFIXES):
+            return ("[wait:sleep]", "idle")
+    for frame in stripped_frames:
+        if frame.startswith(_VFS_IO_PREFIXES):
+            return ("[io:vfs]", "io")
+    for frame in stripped_frames:
+        if frame.startswith(_PREEMPT_PREFIXES):
+            return ("[wait:preempt]", "preempt")
+    return ("[wait:other]", "other")
+
+
+def should_keep_offcpu_category(label: str, group: str, filter_spec: str) -> bool:
+    """
+    Evaluate whether an off-CPU stack with `(label, group)` matches `--offcpu-filter`.
+
+    Supported tokens (comma-separated): `all`, `no-idle`, `io`, `disk`, `network`/`net`,
+    `go`, `vfs`, `pipe`, `lock`, `idle`, `epoll`, `sleep`, `preempt`, `other`.
+    """
+    spec = filter_spec.strip().lower()
+    if not spec or spec == "all":
+        return True
+
+    for tok in (t.strip() for t in spec.split(",") if t.strip()):
+        if tok == "all":
+            return True
+        if tok == "no-idle" and group != "idle":
+            return True
+        if tok == "io" and group == "io":
+            return True
+        if tok == "disk" and label == "[io:disk]":
+            return True
+        if tok in ("network", "net") and label in ("[io:network]", "[io:go_net_read]", "[io:go_net_write]"):
+            return True
+        if tok == "go" and label in ("[io:go_net_read]", "[io:go_net_write]"):
+            return True
+        if tok == "vfs" and label == "[io:vfs]":
+            return True
+        if tok == "pipe" and label == "[io:pipe]":
+            return True
+        if tok == "lock" and group == "lock":
+            return True
+        if tok == "idle" and group == "idle":
+            return True
+        if tok == "epoll" and label == "[wait:epoll]":
+            return True
+        if tok == "sleep" and label == "[wait:sleep]":
+            return True
+        if tok == "preempt" and group == "preempt":
+            return True
+        if tok == "other" and group == "other":
+            return True
+    return False
+
+
 def parse_offcpu_dump(
     text: str,
     symbolizer: Optional[OffCpuSymbolizer] = None,
     insert_dso_name: bool = False,
+    categorize: bool = False,
+    filter_spec: str = "all",
 ) -> ProcessToStackSampleCounters:
     """
-    Parse raw off-CPU dump lines (`<pid> <comm> <total_us> <user_ips_csv> <kernel_ips_csv>`)
+    Parse raw off-CPU dump lines (`<pid> <comm> <total_us> <user_ips_csv> <kernel_ips_csv_or_tag>`)
     into collapsed stacks weighted by microseconds off-CPU.
     """
     sym = symbolizer if symbolizer is not None else OffCpuSymbolizer()
     pid_to_stacks: ProcessToStackSampleCounters = defaultdict(Counter)
 
-    rows: List[Tuple[int, str, int, Tuple[int, ...], Tuple[int, ...]]] = []
+    rows: List[Tuple[int, str, int, Tuple[int, ...], Tuple[int, ...], Optional[str]]] = []
     unique_pid_user_ips: Set[Tuple[int, int]] = set()
 
     for line in text.splitlines():
@@ -830,23 +1049,37 @@ def parse_offcpu_dump(
                 unique_pid_user_ips.add((pid, ip))
 
         kernel_ips: Tuple[int, ...] = ()
-        if kernel_ips_str != "-":
+        bpf_reason_tag: Optional[str] = None
+        if kernel_ips_str.startswith("@"):
+            bpf_reason_tag = kernel_ips_str
+        elif kernel_ips_str != "-":
             try:
                 kernel_ips = tuple(int(ip_hex, 16) for ip_hex in reversed(kernel_ips_str.split(",")) if ip_hex)
             except ValueError:
                 continue
 
-        rows.append((pid, comm, total_us, user_ips, kernel_ips))
+        rows.append((pid, comm, total_us, user_ips, kernel_ips, bpf_reason_tag))
 
     if unique_pid_user_ips:
         sym.prefetch_user_ips(unique_pid_user_ips)
 
-    for pid, comm, total_us, user_ips, kernel_ips in rows:
+    apply_filter = filter_spec.strip().lower() not in ("", "all")
+
+    for pid, comm, total_us, user_ips, kernel_ips, bpf_reason_tag in rows:
+        user_frames = [sym.resolve_user_ip(pid, ip, insert_dso_name=insert_dso_name) for ip in user_ips]
+        kernel_frames = [sym.resolve_kernel_ip(ip) for ip in kernel_ips]
+
+        label, group = classify_offcpu_stack(kernel_frames, bpf_reason_tag=bpf_reason_tag)
+        if apply_filter and not should_keep_offcpu_category(label, group, filter_spec):
+            continue
+
         frames: List[str] = [comm]
-        for ip in user_ips:
-            frames.append(sym.resolve_user_ip(pid, ip, insert_dso_name=insert_dso_name))
-        for ip in kernel_ips:
-            frames.append(sym.resolve_kernel_ip(ip))
+        if categorize:
+            frames.append(label)
+        frames.extend(user_frames)
+        frames.extend(kernel_frames)
+        if not categorize and bpf_reason_tag is not None:
+            frames.append(label)
 
         if len(frames) > 1:
             pid_to_stacks[pid][";".join(frames)] += total_us

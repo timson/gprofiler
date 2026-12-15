@@ -19,6 +19,7 @@
 #define OFFCPU_TASK_COMM_LEN 16
 #define OFFCPU_MAX_STACK_DEPTH 127
 #define OFFCPU_MAX_PID_FILTERS 1024
+#define OFFCPU_MAX_GO_BINARIES 64
 
 /* Bitmask of task states captured when a thread leaves the CPU. */
 #define OFFCPU_STATE_RUNNING         (1U << 0) /* TASK_RUNNING (0): preempted / runqueue wait */
@@ -27,6 +28,11 @@
 #define OFFCPU_STATE_OTHER           (1U << 3) /* Other sleep/stopped states */
 #define OFFCPU_STATE_ALL             (OFFCPU_STATE_RUNNING | OFFCPU_STATE_INTERRUPTIBLE | \
                                       OFFCPU_STATE_UNINTERRUPTIBLE | OFFCPU_STATE_OTHER)
+
+/* Source/reason tag stored in offcpu_key.reason. */
+#define OFFCPU_REASON_SCHED        0U /* kernel sched_switch off-CPU */
+#define OFFCPU_REASON_GO_NET_READ  1U /* Go runtime.netpollblock mode='r' */
+#define OFFCPU_REASON_GO_NET_WRITE 2U /* Go runtime.netpollblock mode='w' */
 
 struct offcpu_cfg {
     __u64 min_block_ns;
@@ -43,8 +49,30 @@ struct offcpu_start_val {
     char comm[OFFCPU_TASK_COMM_LEN];
 };
 
+struct go_pending_val {
+    __u64 start_ns;
+    __u64 pd;
+    __u32 tgid;
+    __u32 mode; /* 'r' (0x72) or 'w' (0x77) */
+    __s32 user_stack_id;
+    char comm[OFFCPU_TASK_COMM_LEN];
+};
+
+struct go_io_key {
+    __u32 tgid;
+    __u32 mode; /* 'r' (0x72) or 'w' (0x77) */
+    __u64 pd;
+};
+
+struct go_io_val {
+    __u64 start_ns;
+    __s32 user_stack_id;
+    char comm[OFFCPU_TASK_COMM_LEN];
+};
+
 struct offcpu_key {
     __u32 tgid;
+    __u32 reason;
     __s32 kernel_stack_id;
     __s32 user_stack_id;
     char comm[OFFCPU_TASK_COMM_LEN];

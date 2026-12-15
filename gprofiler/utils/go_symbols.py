@@ -31,7 +31,7 @@ import struct
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import BinaryIO, Dict, List, Optional, Sequence, Tuple, Union
+from typing import BinaryIO, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from gprofiler.log import get_logger_adapter
 
@@ -54,6 +54,20 @@ _MAX_PCLNTAB_BYTES = 256 * 1024 * 1024
 _MAX_FUNCS = 2_000_000
 _MAX_SYMBOL_NAME_BYTES = 4096
 _GO_PC_CACHE_MAX_ENTRIES = 32_768
+_PT_LOAD = 1
+_PF_X = 1
+_STREAM_CHUNK_BYTES = 1024 * 1024
+
+GO_NETPOLL_REQUIRED_SYMBOLS = (
+    "runtime.netpollblock",
+    "runtime.netpollblockcommit",
+    "runtime.netpollready",
+)
+GO_NETPOLL_OPTIONAL_SYMBOLS = (
+    "runtime.netpolldeadlineimpl",
+    "internal/poll.runtime_pollUnblock",
+)
+GO_NETPOLL_ALL_SYMBOLS = GO_NETPOLL_REQUIRED_SYMBOLS + GO_NETPOLL_OPTIONAL_SYMBOLS
 
 
 @dataclass(frozen=True)
@@ -668,3 +682,246 @@ class GoSymbolizer:
         if dso_clean != exe_realpath:
             return None
         return symtab.lookup(pc - load_bias)
+
+
+def _find_cstring_offsets_in_region(
+    f: BinaryIO,
+    region_start: int,
+    region_size: int,
+    targets: Sequence[str],
+) -> Dict[int, str]:
+    """
+    Stream a NUL-terminated string table region in 1 MiB chunks and return `{relative_offset: name}`
+    for exact string matches in `targets`.
+    """
+    if region_size <= 0 or not targets:
+        return {}
+    needles = [(t, t.encode("utf-8") + b"\x00") for t in targets]
+    max_needle = max(len(n) for _, n in needles)
+    overlap = max(256, max_needle + 1)
+
+    found: Dict[int, str] = {}
+    remaining_names: Set[str] = set(targets)
+
+    f.seek(region_start)
+    offset = 0
+    tail = b""
+    while offset < region_size and remaining_names:
+        to_read = min(_STREAM_CHUNK_BYTES, region_size - offset)
+        chunk = f.read(to_read)
+        if not chunk:
+            break
+        buf = tail + chunk
+        buf_base = offset - len(tail)
+        for name, needle in needles:
+            if name not in remaining_names:
+                continue
+            search_from = 0
+            while True:
+                idx = buf.find(needle, search_from)
+                if idx == -1:
+                    break
+                abs_rel = buf_base + idx
+                if abs_rel == 0 or (idx > 0 and buf[idx - 1] == 0):
+                    found[abs_rel] = name
+                    remaining_names.discard(name)
+                    break
+                search_from = idx + 1
+
+        offset += len(chunk)
+        tail = buf[-overlap:] if len(buf) > overlap else buf
+
+    return found
+
+
+def find_go_symbol_file_offsets(
+    file_path: str,
+    symbol_names: Sequence[str] = GO_NETPOLL_ALL_SYMBOLS,
+) -> Optional[Dict[str, int]]:
+    """
+    Locate ELF file offsets (suitable for `bpf_program__attach_uprobe`) for specific Go runtime
+    functions inside a Go 1.18+ ELF64 binary (stripped or unstripped) using streaming reads (~1 MiB peak).
+
+    Returns `None` if `file_path` is not a Go 1.18+ register-ABI ELF64 binary.
+    """
+    try:
+        with open(file_path, "rb") as f:
+            ehdr = f.read(64)
+            if len(ehdr) < 64 or ehdr[:4] != _ELF_MAGIC:
+                return None
+            if ehdr[4] != _ELFCLASS64 or ehdr[5] not in (_ELFDATA2LSB, _ELFDATA2MSB):
+                return None
+
+            endian = "<" if ehdr[5] == _ELFDATA2LSB else ">"
+            e_type = struct.unpack_from(f"{endian}H", ehdr, 16)[0]
+            if e_type not in (_ET_EXEC, _ET_DYN):
+                return None
+
+            e_phoff, e_shoff = struct.unpack_from(f"{endian}QQ", ehdr, 32)
+            e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(f"{endian}HHHHH", ehdr, 54)
+            if e_shoff == 0 or e_shnum == 0 or e_shentsize < 64 or e_shstrndx >= e_shnum:
+                return None
+
+            exec_segments: List[Tuple[int, int, int]] = []  # (p_vaddr, p_vaddr + p_filesz, p_offset)
+            if e_phoff > 0 and e_phnum > 0 and e_phentsize >= 56:
+                f.seek(e_phoff)
+                ph_table = f.read(e_phentsize * e_phnum)
+                for i in range(e_phnum):
+                    base = i * e_phentsize
+                    if base + 56 > len(ph_table):
+                        break
+                    p_type, p_flags, p_offset, p_vaddr, _p_paddr, p_filesz = struct.unpack_from(
+                        f"{endian}IIQQQQ", ph_table, base
+                    )
+                    if p_type == _PT_LOAD and (p_flags & _PF_X) and p_filesz > 0:
+                        exec_segments.append((p_vaddr, p_vaddr + p_filesz, p_offset))
+
+            f.seek(e_shoff)
+            sh_table = f.read(e_shentsize * e_shnum)
+            if len(sh_table) < e_shentsize * e_shnum:
+                return None
+
+            shstr_base = e_shstrndx * e_shentsize
+            shstr_off, shstr_size = struct.unpack_from(f"{endian}QQ", sh_table, shstr_base + 24)
+            if shstr_size > 16 * 1024 * 1024:
+                return None
+            f.seek(shstr_off)
+            shstrtab = f.read(shstr_size)
+
+            text_vaddr = 0
+            text_file_offset = 0
+            pcln_off = 0
+            pcln_size = 0
+
+            for i in range(e_shnum):
+                base = i * e_shentsize
+                sh_name = struct.unpack_from(f"{endian}I", sh_table, base)[0]
+                if sh_name >= len(shstrtab):
+                    continue
+                nul = shstrtab.find(b"\x00", sh_name)
+                sec_name = shstrtab[sh_name:nul] if nul != -1 else shstrtab[sh_name:]
+                if sec_name == b".text":
+                    text_vaddr, text_file_offset = struct.unpack_from(f"{endian}QQ", sh_table, base + 16)
+                elif sec_name == b".gopclntab":
+                    pcln_off, pcln_size = struct.unpack_from(f"{endian}QQ", sh_table, base + 24)
+
+            if pcln_size < 64 or pcln_size > _MAX_PCLNTAB_BYTES:
+                return None
+
+            f.seek(pcln_off)
+            header = f.read(min(128, pcln_size))
+            index = parse_gopclntab_header(
+                header,
+                pcln_off,
+                pcln_size,
+                is_pie=(e_type == _ET_DYN),
+                text_vaddr=text_vaddr,
+                text_file_offset=text_file_offset,
+            )
+            # Only attach register-ABI uprobes to Go 1.18+ binaries (ver_118_plus guarantees register ABI).
+            if index is None or not index.ver_118_plus:
+                return None
+
+            # 1) Find exact nameOff values inside `.gopclntab` funcname region (streaming, 1 MiB chunks).
+            funcname_abs = index.pcln_off + index.funcname_off
+            funcname_end_rel = index.funcdata_off if index.funcdata_off > index.funcname_off else index.pcln_size
+            name_offs = _find_cstring_offsets_in_region(
+                f, funcname_abs, funcname_end_rel - index.funcname_off, symbol_names
+            )
+            if not name_offs:
+                return {}
+
+            def vaddr_to_file_offset(vaddr: int) -> Optional[int]:
+                for seg_start, seg_end, seg_off in exec_segments:
+                    if seg_start <= vaddr < seg_end:
+                        return vaddr - seg_start + seg_off
+                if index.text_vaddr != 0 and vaddr >= index.text_vaddr:
+                    return vaddr - (index.text_vaddr - index.text_file_offset)
+                return None
+
+            # 2) Stream functab in batches of 4,096 entries and batch-read their `_func.nameOff` fields.
+            functab_abs = index.pcln_off + index.functab_off
+            funcdata_abs = index.pcln_off + index.funcdata_off
+            pcln_end = index.pcln_off + index.pcln_size
+            pair_fmt = f"{index.endian}II"
+            u32_fmt = f"{index.endian}I"
+
+            found_offsets: Dict[str, int] = {}
+            target_count = len(name_offs)
+            batch_entries = 4096
+
+            for batch_start in range(0, index.nfunctab, batch_entries):
+                if len(found_offsets) >= target_count:
+                    break
+                count = min(batch_entries, index.nfunctab - batch_start)
+                f.seek(functab_abs + (2 * batch_start) * 4)
+                ft_chunk = f.read(count * 8)
+                if len(ft_chunk) < 8:
+                    break
+                pairs = list(struct.iter_unpack(pair_fmt, ft_chunk[: (len(ft_chunk) // 8) * 8]))
+                if not pairs:
+                    break
+
+                # Check if `_func` offsets in this batch are contiguous enough to read in one slice (<= 2 MiB).
+                min_fo = min(fo for _, fo in pairs)
+                max_fo = max(fo for _, fo in pairs)
+                span = (max_fo + 8) - min_fo
+                if span <= 2 * 1024 * 1024 and funcdata_abs + min_fo + span <= pcln_end:
+                    f.seek(funcdata_abs + min_fo)
+                    fd_chunk = f.read(span)
+                    for entry_off, func_off in pairs:
+                        rel_pos = (func_off - min_fo) + 4
+                        if rel_pos + 4 > len(fd_chunk):
+                            continue
+                        n_off = struct.unpack_from(u32_fmt, fd_chunk, rel_pos)[0]
+                        sym_name = name_offs.get(n_off)
+                        if sym_name is not None and sym_name not in found_offsets:
+                            file_off = vaddr_to_file_offset(index.text_start + entry_off)
+                            if file_off is not None and file_off > 0:
+                                found_offsets[sym_name] = file_off
+                                if len(found_offsets) >= target_count:
+                                    break
+                else:
+                    for entry_off, func_off in pairs:
+                        pos = funcdata_abs + func_off + 4
+                        if pos + 4 > pcln_end:
+                            continue
+                        f.seek(pos)
+                        raw_noff = f.read(4)
+                        if len(raw_noff) < 4:
+                            continue
+                        n_off = struct.unpack(u32_fmt, raw_noff)[0]
+                        sym_name = name_offs.get(n_off)
+                        if sym_name is not None and sym_name not in found_offsets:
+                            file_off = vaddr_to_file_offset(index.text_start + entry_off)
+                            if file_off is not None and file_off > 0:
+                                found_offsets[sym_name] = file_off
+                                if len(found_offsets) >= target_count:
+                                    break
+
+            return found_offsets
+    except OSError:
+        return None
+
+
+@functools.lru_cache(maxsize=256)
+def find_go_netpoll_file_offsets_cached(
+    dev: int, ino: int, mtime_ns: int, file_path: str
+) -> Optional[Tuple[int, int, int, int, int]]:
+    """
+    Cached lookup of `(netpollblock, netpollblockcommit, netpollready, netpolldeadlineimpl, runtime_pollUnblock)`
+    ELF file offsets for a Go 1.18+ binary. Returns `None` if not a compatible Go binary or required symbols missing.
+    """
+    offsets = find_go_symbol_file_offsets(file_path, GO_NETPOLL_ALL_SYMBOLS)
+    if not offsets:
+        return None
+    for req in GO_NETPOLL_REQUIRED_SYMBOLS:
+        if req not in offsets:
+            return None
+    return (
+        offsets["runtime.netpollblock"],
+        offsets["runtime.netpollblockcommit"],
+        offsets["runtime.netpollready"],
+        offsets.get("runtime.netpolldeadlineimpl", 0),
+        offsets.get("internal/poll.runtime_pollUnblock", 0),
+    )
