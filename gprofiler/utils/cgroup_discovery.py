@@ -593,7 +593,7 @@ def discover_offcpu_target_cgroups(
             continue
 
         # Check processes inside this cgroup: skip hostPID containers and system daemons.
-        valid_pids: List[int] = []
+        cg_valid_pids: List[int] = []
         has_hostpid_or_daemon = False
         for pid in cg.pids:
             if enforce_container_pidns and not is_in_container_pidns(pid, host_pid_ns=host_pid_ns):
@@ -603,10 +603,10 @@ def discover_offcpu_target_cgroups(
             if is_system_daemon_comm(comm):
                 has_hostpid_or_daemon = True
                 continue
-            valid_pids.append(pid)
+            cg_valid_pids.append(pid)
 
         # If a cgroup has processes and ALL of them are hostPID or system daemons, never allow it.
-        if cg.pids and not valid_pids and has_hostpid_or_daemon:
+        if cg.pids and not cg_valid_pids and has_hostpid_or_daemon:
             continue
 
         if k8s_only and k8s_pods is not None:
@@ -621,15 +621,15 @@ def discover_offcpu_target_cgroups(
             if not allow_offcpu:
                 continue
             allowed_ids.add(cg.cgroup_id)
-            allowed_pids.update(valid_pids)
+            allowed_pids.update(cg_valid_pids)
             if allow_go:
                 go_io_ids.add(cg.cgroup_id)
-                go_io_pids.update(valid_pids)
+                go_io_pids.update(cg_valid_pids)
         else:
             allowed_ids.add(cg.cgroup_id)
-            allowed_pids.update(valid_pids)
+            allowed_pids.update(cg_valid_pids)
             go_io_ids.add(cg.cgroup_id)
-            go_io_pids.update(valid_pids)
+            go_io_pids.update(cg_valid_pids)
 
     return CgroupDiscoveryResult(
         scope=eff_scope,
