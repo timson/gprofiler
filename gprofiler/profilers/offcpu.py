@@ -61,7 +61,6 @@ from gprofiler.utils.cgroup_discovery import (
     CgroupDiscoveryResult,
     discover_offcpu_target_cgroups,
     get_host_pid_ns,
-    get_process_cgroup_id,
     is_in_container_pidns,
     is_system_daemon_comm,
     parse_csv_set,
@@ -324,11 +323,8 @@ class OffCpuProfiler(SystemProfilerBase):
         discovery = self._last_discovery
         if discovery is None or not discovery.cgroup_v2_available or discovery.filter_mode == "none":
             return True
-        cg_id = get_process_cgroup_id(pid)
         if discovery.filter_mode == "allow":
-            return cg_id is not None and cg_id in discovery.cgroup_ids
-        if discovery.filter_mode == "deny":
-            return cg_id is None or cg_id not in discovery.cgroup_ids
+            return pid in discovery.allowed_pids
         return True
 
     def _discover_go_netpoll_probes(self) -> List[str]:
@@ -345,6 +341,8 @@ class OffCpuProfiler(SystemProfilerBase):
         pids: List[int] = []
         if self._profiler_state.processes_to_profile:
             pids = [p.pid for p in self._profiler_state.processes_to_profile]
+        elif discovery is not None and discovery.cgroup_v2_available:
+            pids = sorted(discovery.go_io_pids)
         else:
             for p_dir in glob.glob("/proc/[0-9]*/exe"):
                 try:
@@ -367,11 +365,9 @@ class OffCpuProfiler(SystemProfilerBase):
                 continue
             if is_system_daemon_comm(comm):
                 continue
-            # Hard guardrail #3: Require membership in discovered Go-eligible workload cgroups when cgroup v2 is active.
-            if discovery is not None and discovery.cgroup_v2_available:
-                cg_id = get_process_cgroup_id(pid)
-                if cg_id is None or cg_id not in discovery.go_io_cgroup_ids:
-                    continue
+            # Hard guardrail #3: Require membership in discovered Go-eligible workload PIDs when cgroup v2 is active.
+            if discovery is not None and discovery.cgroup_v2_available and pid not in discovery.go_io_pids:
+                continue
 
             exe_path = f"/proc/{pid}/exe"
             try:

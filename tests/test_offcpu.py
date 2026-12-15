@@ -686,6 +686,8 @@ def test_cgroup_discovery_system_exclusions_and_k8s_policy(tmp_path: Path) -> No
         filter_mode="allow",
         cgroup_ids={101, 202},
         go_io_cgroup_ids={101},
+        allowed_pids={1001, 1002},
+        go_io_pids={1001},
         k8s_api_used=True,
         cgroup_v2_available=True,
     )
@@ -693,3 +695,54 @@ def test_cgroup_discovery_system_exclusions_and_k8s_policy(tmp_path: Path) -> No
     assert "--cgroup-filter-file" in cmd
     assert "--cgroup-filter-mode" in cmd and "allow" in cmd
     assert "--go-probes-file" not in cmd
+
+    # 5) Synthetic cgroup v2 filesystem tree walk: excludes system.slice/containerd & gke-system, allows user app.
+    from gprofiler.utils.cgroup_discovery import discover_offcpu_target_cgroups
+
+    cg_root = tmp_path / "cgroup"
+    cg_root.mkdir()
+    (cg_root / "cgroup.controllers").write_text("cpu memory io\n", encoding="utf-8")
+    ctd_dir = cg_root / "system.slice" / "containerd.service"
+    ctd_dir.mkdir(parents=True)
+    (ctd_dir / "cgroup.procs").write_text("500\n", encoding="utf-8")
+
+    gke_pod_dir = (
+        cg_root
+        / "kubepods.slice"
+        / "kubepods-burstable.slice"
+        / "kubepods-burstable-pod11111111_1111_1111_1111_111111111111.slice"
+        / "cri-containerd-gkesys.scope"
+    )
+    gke_pod_dir.mkdir(parents=True)
+    (gke_pod_dir / "cgroup.procs").write_text("600\n", encoding="utf-8")
+
+    app_pod_dir = (
+        cg_root
+        / "kubepods.slice"
+        / "kubepods-burstable.slice"
+        / "kubepods-burstable-pod22222222_2222_2222_2222_222222222222.slice"
+        / "cri-containerd-myapp.scope"
+    )
+    app_pod_dir.mkdir(parents=True)
+    (app_pod_dir / "cgroup.procs").write_text("700\n", encoding="utf-8")
+
+    pods_map = {
+        "11111111-1111-1111-1111-111111111111": K8sPodInfo(
+            "11111111-1111-1111-1111-111111111111", "gke-system", "gke", False
+        ),
+        "22222222-2222-2222-2222-222222222222": K8sPodInfo(
+            "22222222-2222-2222-2222-222222222222", "default", "api", False
+        ),
+    }
+    res = discover_offcpu_target_cgroups(
+        scope="k8s-workloads",
+        cgroup_root=str(cg_root),
+        k8s_pods_override=pods_map,
+        enforce_container_pidns=False,
+    )
+    assert res.filter_mode == "allow"
+    assert res.k8s_api_used is True
+    assert app_pod_dir.stat().st_ino in res.cgroup_ids
+    assert gke_pod_dir.stat().st_ino not in res.cgroup_ids
+    assert ctd_dir.stat().st_ino not in res.cgroup_ids
+    assert res.allowed_pids == {700}

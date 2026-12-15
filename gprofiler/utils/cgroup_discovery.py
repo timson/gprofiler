@@ -18,6 +18,9 @@ Parca/Pyroscope-style cgroup v2 & Kubernetes workload discovery for safe off-CPU
 
 Prevents off-CPU BPF tracing, Go uprobes, and py-spy from ever touching `containerd`,
 `containerd-shim`, `kubelet`, `dockerd`, `systemd`, or Kubernetes/GKE control-plane pods.
+
+Walks `/proc/1/root/sys/fs/cgroup` directly so cgroup v2 inode discovery works accurately even
+when gProfiler runs inside a private container cgroup namespace (Docker or GKE without cgroupns=host).
 """
 
 import glob
@@ -30,13 +33,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Dict, FrozenSet, Optional, Sequence, Set, Tuple
+from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from gprofiler.log import get_logger_adapter
 
 logger = get_logger_adapter(__name__)
 
 DEFAULT_CGROUP_ROOT = "/sys/fs/cgroup"
+HOST_PROC1_CGROUP_ROOT = "/proc/1/root/sys/fs/cgroup"
 _K8S_SA_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 _K8S_SA_CA_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 
@@ -131,16 +135,6 @@ _DENY_SYSTEM_CGROUP_RELPATHS: Tuple[str, ...] = (
     "system.slice/crio.service",
 )
 
-_CONTAINER_CGROUP_MARKERS: Tuple[str, ...] = (
-    "/kubepods",
-    "docker-",
-    "/docker/",
-    "/libpod-",
-    "/lxc/",
-    "cri-containerd-",
-    "crio-",
-)
-
 _LOGGED_K8S_FALLBACK = False
 
 
@@ -159,6 +153,8 @@ class CgroupDiscoveryResult:
     filter_mode: str  # "allow" | "deny" | "none"
     cgroup_ids: Set[int]
     go_io_cgroup_ids: Set[int]
+    allowed_pids: Set[int]
+    go_io_pids: Set[int]
     k8s_api_used: bool
     cgroup_v2_available: bool
 
@@ -173,8 +169,21 @@ def is_system_daemon_comm(comm: str) -> bool:
     return c.startswith(SYSTEM_DAEMON_COMM_PREFIXES)
 
 
-def is_cgroup_v2(cgroup_root: str = DEFAULT_CGROUP_ROOT) -> bool:
-    return os.path.exists(os.path.join(cgroup_root, "cgroup.controllers"))
+def resolve_host_cgroup_root(cgroup_root: Optional[str] = None) -> str:
+    """
+    Resolve the host cgroup v2 mount root. Prefers `/proc/1/root/sys/fs/cgroup` so containers
+    running inside a private cgroup namespace still see the full host cgroup hierarchy.
+    """
+    if cgroup_root is not None:
+        return cgroup_root
+    if os.path.exists(os.path.join(HOST_PROC1_CGROUP_ROOT, "cgroup.controllers")):
+        return HOST_PROC1_CGROUP_ROOT
+    return DEFAULT_CGROUP_ROOT
+
+
+def is_cgroup_v2(cgroup_root: Optional[str] = None) -> bool:
+    root = resolve_host_cgroup_root(cgroup_root)
+    return os.path.exists(os.path.join(root, "cgroup.controllers"))
 
 
 def parse_cgroup_v2_path_from_text(text: str) -> Optional[str]:
@@ -193,20 +202,30 @@ def get_process_cgroup_v2_path(pid: int) -> Optional[str]:
         return None
 
 
-def get_cgroup_id(rel_path: str, cgroup_root: str = DEFAULT_CGROUP_ROOT) -> Optional[int]:
+def get_cgroup_id(rel_path: str, cgroup_root: Optional[str] = None) -> Optional[int]:
+    root = resolve_host_cgroup_root(cgroup_root)
     cleaned = rel_path.lstrip("/")
-    full_path = os.path.join(cgroup_root, cleaned) if cleaned else cgroup_root
+    full_path = os.path.join(root, cleaned) if cleaned else root
     try:
         return os.stat(full_path).st_ino
     except OSError:
         return None
 
 
-def get_process_cgroup_id(pid: int, cgroup_root: str = DEFAULT_CGROUP_ROOT) -> Optional[int]:
-    rel_path = get_process_cgroup_v2_path(pid)
-    if rel_path is None:
-        return None
-    return get_cgroup_id(rel_path, cgroup_root=cgroup_root)
+def get_self_cgroup_id(cgroup_root: Optional[str] = None) -> Optional[int]:
+    """
+    Return the current gProfiler process's cgroup v2 inode ID, working in both host cgroupns
+    and private container cgroupns (where `/proc/self/cgroup` is `0::/` and `/sys/fs/cgroup` is self).
+    """
+    self_rel = get_process_cgroup_v2_path(os.getpid())
+    if self_rel == "/":
+        try:
+            return os.stat(DEFAULT_CGROUP_ROOT).st_ino
+        except OSError:
+            return None
+    if self_rel:
+        return get_cgroup_id(self_rel, cgroup_root=cgroup_root)
+    return None
 
 
 def get_host_pid_ns() -> Optional[str]:
@@ -243,13 +262,14 @@ def is_k8s_environment() -> bool:
     return os.environ.get("GPROFILER_IN_K8S") == "1" or os.path.exists(_K8S_SA_TOKEN_PATH)
 
 
-def is_container_host_environment(cgroup_root: str = DEFAULT_CGROUP_ROOT) -> bool:
+def is_container_host_environment(cgroup_root: Optional[str] = None) -> bool:
     if os.environ.get("GPROFILER_IN_CONTAINER") == "1":
         return True
-    return os.path.exists("/var/run/docker.sock") or os.path.exists(os.path.join(cgroup_root, "system.slice"))
+    root = resolve_host_cgroup_root(cgroup_root)
+    return os.path.exists("/var/run/docker.sock") or os.path.exists(os.path.join(root, "system.slice"))
 
 
-def resolve_effective_scope(scope: str, cgroup_root: str = DEFAULT_CGROUP_ROOT) -> str:
+def resolve_effective_scope(scope: str, cgroup_root: Optional[str] = None) -> str:
     norm = scope.strip().lower()
     if norm in ("k8s-workloads", "containers", "all"):
         return norm
@@ -382,9 +402,22 @@ def _read_proc_comm(pid: int) -> str:
         return ""
 
 
+def _read_cgroup_procs(cg_dir: str) -> List[int]:
+    pids: List[int] = []
+    try:
+        with open(os.path.join(cg_dir, "cgroup.procs"), "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                s = line.strip()
+                if s.isdigit():
+                    pids.append(int(s))
+    except OSError:
+        pass
+    return pids
+
+
 def _collect_system_deny_cgroup_ids(
     self_cgroup_id: Optional[int],
-    cgroup_root: str = DEFAULT_CGROUP_ROOT,
+    cgroup_root: str,
 ) -> Set[int]:
     deny_ids: Set[int] = set()
     if self_cgroup_id is not None:
@@ -396,53 +429,78 @@ def _collect_system_deny_cgroup_ids(
     return deny_ids
 
 
-def _scan_running_container_cgroups(
+@dataclass(frozen=True)
+class _WalkedContainerCgroup:
+    cgroup_id: int
+    rel_path: str
+    pod_uid: Optional[str]
+    pids: Tuple[int, ...]
+
+
+def _walk_container_cgroups_from_cgroupfs(
     *,
     k8s_only: bool,
-    self_cgroup_id: Optional[int],
-    self_pod_uid: Optional[str],
-    cgroup_root: str = DEFAULT_CGROUP_ROOT,
-) -> Dict[int, Tuple[str, Optional[str]]]:
+    cgroup_root: str,
+) -> List[_WalkedContainerCgroup]:
     """
-    Scan running processes to discover active container cgroup v2 IDs (`{cg_id: (rel_path, pod_uid)}`).
-    Only includes processes running inside a non-host PID namespace and never includes system daemons.
+    Walk the host cgroup v2 filesystem directly to find all container cgroups (`kubepods*`,
+    `system.slice/docker-*.scope`, `docker/*`, `machine.slice/libpod-*.scope`).
+    Immune to private container cgroup namespaces.
     """
-    host_pid_ns = get_host_pid_ns()
-    discovered: Dict[int, Tuple[str, Optional[str]]] = {}
+    roots_to_walk: List[str] = []
+    for pattern in ("kubepods*",):
+        roots_to_walk.extend(glob.glob(os.path.join(cgroup_root, pattern)))
 
-    for cg_file in glob.glob("/proc/[0-9]*/cgroup"):
-        try:
-            pid = int(cg_file.split("/")[2])
-        except (IndexError, ValueError):
+    if not k8s_only:
+        for pattern in (
+            "system.slice/docker-*.scope",
+            "docker",
+            "machine.slice/libpod-*.scope",
+            "lxc*",
+        ):
+            roots_to_walk.extend(glob.glob(os.path.join(cgroup_root, pattern)))
+
+    results: List[_WalkedContainerCgroup] = []
+    seen_inodes: Set[int] = set()
+
+    for start_dir in roots_to_walk:
+        if not os.path.isdir(start_dir):
             continue
-        if not is_in_container_pidns(pid, host_pid_ns=host_pid_ns):
-            continue
-        comm = _read_proc_comm(pid)
-        if is_system_daemon_comm(comm):
-            continue
-        try:
-            with open(cg_file, "r", encoding="utf-8", errors="replace") as f:
-                rel_path = parse_cgroup_v2_path_from_text(f.read())
-        except OSError:
-            continue
-        if not rel_path or rel_path == "/":
-            continue
-        if k8s_only:
-            if "/kubepods" not in rel_path:
+        for dirpath, dirnames, filenames in os.walk(start_dir):
+            if "cgroup.procs" not in filenames:
                 continue
-        else:
-            if not any(marker in rel_path for marker in _CONTAINER_CGROUP_MARKERS):
+            rel_path = "/" + os.path.relpath(dirpath, cgroup_root).replace("\\", "/")
+            pod_uid = extract_pod_uid_from_cgroup_path(rel_path)
+
+            # Skip intermediate parent slices (e.g. `kubepods.slice`, `kubepods-burstable.slice`, `docker/`)
+            # unless they are leaf container directories or contain processes directly.
+            is_leaf = len(dirnames) == 0
+            pids = _read_cgroup_procs(dirpath)
+            if not is_leaf and not pids:
+                continue
+            if k8s_only and pod_uid is None:
+                continue
+            # For K8s, skip the pod-level slice itself if it has container sub-cgroups and no direct procs.
+            if k8s_only and os.path.basename(dirpath).endswith(".slice") and not pids:
                 continue
 
-        pod_uid = extract_pod_uid_from_cgroup_path(rel_path)
-        if self_pod_uid is not None and pod_uid == self_pod_uid:
-            continue
-        cg_id = get_cgroup_id(rel_path, cgroup_root=cgroup_root)
-        if cg_id is None or cg_id == self_cgroup_id:
-            continue
-        discovered[cg_id] = (rel_path, pod_uid)
+            try:
+                cg_id = os.stat(dirpath).st_ino
+            except OSError:
+                continue
+            if cg_id in seen_inodes:
+                continue
+            seen_inodes.add(cg_id)
+            results.append(
+                _WalkedContainerCgroup(
+                    cgroup_id=cg_id,
+                    rel_path=rel_path,
+                    pod_uid=pod_uid,
+                    pids=tuple(pids),
+                )
+            )
 
-    return discovered
+    return results
 
 
 def discover_offcpu_target_cgroups(
@@ -451,105 +509,135 @@ def discover_offcpu_target_cgroups(
     include_namespaces: Optional[Sequence[str]] = None,
     exclude_namespaces: Optional[Sequence[str]] = None,
     go_io_namespaces: Optional[Sequence[str]] = None,
-    cgroup_root: str = DEFAULT_CGROUP_ROOT,
+    cgroup_root: Optional[str] = None,
     k8s_pods_override: Optional[Dict[str, K8sPodInfo]] = None,
+    enforce_container_pidns: bool = True,
 ) -> CgroupDiscoveryResult:
     """
     Discover cgroup v2 IDs to pass to `offcpu --cgroup-filter-file` for safe workload-scoped profiling.
     """
-    eff_scope = resolve_effective_scope(scope, cgroup_root=cgroup_root)
-    if not is_cgroup_v2(cgroup_root=cgroup_root):
+    root = resolve_host_cgroup_root(cgroup_root)
+    eff_scope = resolve_effective_scope(scope, cgroup_root=root)
+    if not is_cgroup_v2(cgroup_root=root):
         return CgroupDiscoveryResult(
             scope=eff_scope,
             filter_mode="none",
             cgroup_ids=set(),
             go_io_cgroup_ids=set(),
+            allowed_pids=set(),
+            go_io_pids=set(),
             k8s_api_used=False,
             cgroup_v2_available=False,
         )
 
-    self_rel = get_process_cgroup_v2_path(os.getpid())
-    self_cgroup_id = get_cgroup_id(self_rel, cgroup_root=cgroup_root) if self_rel else None
-    self_pod_uid = extract_pod_uid_from_cgroup_path(self_rel) if self_rel else None
+    self_cgroup_id = get_self_cgroup_id(cgroup_root=root)
+    host_pid_ns = get_host_pid_ns() if enforce_container_pidns else None
 
     if eff_scope == "all":
-        deny_ids = _collect_system_deny_cgroup_ids(self_cgroup_id, cgroup_root=cgroup_root)
-        # For "all" scope, still restrict Go uprobes to container cgroups only (never host daemons).
-        container_cgs = _scan_running_container_cgroups(
-            k8s_only=False,
-            self_cgroup_id=self_cgroup_id,
-            self_pod_uid=self_pod_uid,
-            cgroup_root=cgroup_root,
-        )
+        deny_ids = _collect_system_deny_cgroup_ids(self_cgroup_id, cgroup_root=root)
+        walked = _walk_container_cgroups_from_cgroupfs(k8s_only=False, cgroup_root=root)
+        go_ids: Set[int] = set()
+        go_pids: Set[int] = set()
+        for cg in walked:
+            if cg.cgroup_id == self_cgroup_id:
+                continue
+            valid_pids = [
+                p
+                for p in cg.pids
+                if (not enforce_container_pidns or is_in_container_pidns(p, host_pid_ns=host_pid_ns))
+                and not is_system_daemon_comm(_read_proc_comm(p))
+            ]
+            if valid_pids:
+                go_ids.add(cg.cgroup_id)
+                go_pids.update(valid_pids)
         return CgroupDiscoveryResult(
             scope=eff_scope,
             filter_mode="deny",
             cgroup_ids=deny_ids,
-            go_io_cgroup_ids=set(container_cgs.keys()),
+            go_io_cgroup_ids=go_ids,
+            allowed_pids=set(),
+            go_io_pids=go_pids,
             k8s_api_used=False,
             cgroup_v2_available=True,
         )
 
-    if eff_scope == "containers":
-        container_cgs = _scan_running_container_cgroups(
-            k8s_only=False,
-            self_cgroup_id=self_cgroup_id,
-            self_pod_uid=self_pod_uid,
-            cgroup_root=cgroup_root,
-        )
-        cg_ids = set(container_cgs.keys())
-        return CgroupDiscoveryResult(
-            scope=eff_scope,
-            filter_mode="allow",
-            cgroup_ids=cg_ids,
-            go_io_cgroup_ids=set(cg_ids),
-            k8s_api_used=False,
-            cgroup_v2_available=True,
-        )
+    k8s_only = eff_scope == "k8s-workloads"
+    walked = _walk_container_cgroups_from_cgroupfs(k8s_only=k8s_only, cgroup_root=root)
 
-    # eff_scope == "k8s-workloads"
+    # Identify gProfiler's own pod UID from walked cgroups (works even inside a private cgroupns!).
+    self_pod_uid: Optional[str] = None
+    if self_cgroup_id is not None:
+        for cg in walked:
+            if cg.cgroup_id == self_cgroup_id and cg.pod_uid is not None:
+                self_pod_uid = cg.pod_uid
+                break
+
     inc_ns = set(include_namespaces or ())
     exc_ns = set(exclude_namespaces) if exclude_namespaces is not None else set(DEFAULT_EXCLUDED_K8S_NAMESPACES)
     go_ns = set(go_io_namespaces or ())
 
-    k8s_pods = k8s_pods_override if k8s_pods_override is not None else fetch_local_k8s_pods()
+    k8s_pods: Optional[Dict[str, K8sPodInfo]] = None
+    if k8s_only:
+        k8s_pods = k8s_pods_override if k8s_pods_override is not None else fetch_local_k8s_pods()
     k8s_api_used = k8s_pods is not None
-
-    container_cgs = _scan_running_container_cgroups(
-        k8s_only=True,
-        self_cgroup_id=self_cgroup_id,
-        self_pod_uid=self_pod_uid,
-        cgroup_root=cgroup_root,
-    )
 
     allowed_ids: Set[int] = set()
     go_io_ids: Set[int] = set()
+    allowed_pids: Set[int] = set()
+    go_io_pids: Set[int] = set()
 
-    for cg_id, (_rel_path, pod_uid) in container_cgs.items():
-        if k8s_pods is not None:
-            if pod_uid is None or pod_uid not in k8s_pods:
-                # Fail-closed when K8s API is active: skip unknown pods until visible.
+    for cg in walked:
+        if cg.cgroup_id == self_cgroup_id:
+            continue
+        if self_pod_uid is not None and cg.pod_uid == self_pod_uid:
+            continue
+
+        # Check processes inside this cgroup: skip hostPID containers and system daemons.
+        valid_pids: List[int] = []
+        has_hostpid_or_daemon = False
+        for pid in cg.pids:
+            if enforce_container_pidns and not is_in_container_pidns(pid, host_pid_ns=host_pid_ns):
+                has_hostpid_or_daemon = True
+                continue
+            comm = _read_proc_comm(pid)
+            if is_system_daemon_comm(comm):
+                has_hostpid_or_daemon = True
+                continue
+            valid_pids.append(pid)
+
+        # If a cgroup has processes and ALL of them are hostPID or system daemons, never allow it.
+        if cg.pids and not valid_pids and has_hostpid_or_daemon:
+            continue
+
+        if k8s_only and k8s_pods is not None:
+            if cg.pod_uid is None or cg.pod_uid not in k8s_pods:
                 continue
             allow_offcpu, allow_go = evaluate_k8s_pod_policy(
-                k8s_pods[pod_uid],
+                k8s_pods[cg.pod_uid],
                 include_namespaces=inc_ns,
                 exclude_namespaces=exc_ns,
                 go_io_namespaces=go_ns,
             )
-            if allow_offcpu:
-                allowed_ids.add(cg_id)
-                if allow_go:
-                    go_io_ids.add(cg_id)
+            if not allow_offcpu:
+                continue
+            allowed_ids.add(cg.cgroup_id)
+            allowed_pids.update(valid_pids)
+            if allow_go:
+                go_io_ids.add(cg.cgroup_id)
+                go_io_pids.update(valid_pids)
         else:
-            # Zero-RBAC fallback: already restricted to `/kubepods*` + non-host PID namespace + non-daemon comms.
-            allowed_ids.add(cg_id)
-            go_io_ids.add(cg_id)
+            allowed_ids.add(cg.cgroup_id)
+            allowed_pids.update(valid_pids)
+            go_io_ids.add(cg.cgroup_id)
+            go_io_pids.update(valid_pids)
 
     return CgroupDiscoveryResult(
         scope=eff_scope,
         filter_mode="allow",
         cgroup_ids=allowed_ids,
         go_io_cgroup_ids=go_io_ids,
+        allowed_pids=allowed_pids,
+        go_io_pids=go_io_pids,
         k8s_api_used=k8s_api_used,
         cgroup_v2_available=True,
     )
