@@ -17,5 +17,6 @@
 set -exu
 
 git clone --depth 1 -b "$(cat pyspy_tag.txt)" https://github.com/benfred/py-spy.git && git -C py-spy reset --hard "$(cat pyspy_commit.txt)"
+git -C py-spy apply ../pyspy_offcpu.patch
 cd py-spy
 cargo build --release --features unwind --target="$(uname -m)"-unknown-linux-musl

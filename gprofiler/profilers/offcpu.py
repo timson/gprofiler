@@ -26,13 +26,19 @@ import glob
 import os
 import resource
 import signal
+from collections import Counter
 from pathlib import Path
 from subprocess import Popen
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from granulate_utils.linux.ns import get_process_nspid
+from granulate_utils.linux.process import is_process_basename_matching
+from granulate_utils.python import _BLACKLISTED_PYTHON_PROCS, DETECTED_PYTHON_PROCESSES_REGEX
+from psutil import NoSuchProcess, Process
+
 from gprofiler.consts import OFFCPU_PROFILING_MODE
 from gprofiler.exceptions import CalledProcessError, StopEventSetException
-from gprofiler.gprofiler_types import ProcessToProfileData, ProfileData, nonnegative_integer
+from gprofiler.gprofiler_types import ProcessToProfileData, ProfileData, StackToSampleCount, nonnegative_integer
 from gprofiler.log import get_logger_adapter
 from gprofiler.metadata import ProfileMetadata
 from gprofiler.profiler_state import ProfilerState
@@ -40,6 +46,7 @@ from gprofiler.profilers.profiler_base import SystemProfilerBase
 from gprofiler.profilers.registry import ProfilerArgument, register_profiler
 from gprofiler.utils import (
     cleanup_process_reference,
+    pgrep_maps,
     random_prefix,
     reap_process,
     remove_files_by_prefix,
@@ -50,7 +57,14 @@ from gprofiler.utils import (
     wait_event,
 )
 from gprofiler.utils.go_symbols import find_go_netpoll_file_offsets_cached
-from gprofiler.utils.offcpu_symbolizer import KernelSymbolizer, OffCpuSymbolizer, parse_offcpu_dump
+from gprofiler.utils.offcpu_symbolizer import (
+    KernelSymbolizer,
+    OffCpuSymbolizer,
+    parse_asyncio_offcpu_text,
+    parse_offcpu_dump,
+    parse_pyspy_offcpu_text,
+)
+from gprofiler.utils.process import process_comm, search_proc_maps
 
 logger = get_logger_adapter(__name__)
 
@@ -123,6 +137,13 @@ class OffCpuEbpfError(CalledProcessError):
             "with full goroutine stacks on Go 1.18+ binaries).",
         ),
         ProfilerArgument(
+            "--no-offcpu-python",
+            dest="offcpu_python",
+            action="store_false",
+            default=True,
+            help="Disable Python off-CPU stack collection (py-spy --offcpu + asyncio coroutine off-CPU dump pickup).",
+        ),
+        ProfilerArgument(
             "--offcpu-path",
             dest="offcpu_path",
             type=str,
@@ -141,10 +162,14 @@ class OffCpuEbpfError(CalledProcessError):
 )
 class OffCpuProfiler(SystemProfilerBase):
     OFFCPU_RESOURCE = "offcpu/offcpu"
+    PYSPY_RESOURCE = "python/py-spy"
     _DUMP_SIGNAL = signal.SIGUSR2
     _START_TIMEOUT_S = 10
     _DUMP_TIMEOUT_S = 5
+    _PYSPY_COLLECT_TIMEOUT_S = 5
     _MAX_GO_BINARIES = 64
+    _MAX_PYTHON_PROCESSES = 16
+    _KERNEL_IO_CATEGORIES = ("[io:disk]", "[io:network]", "[io:pipe]", "[io:vfs]")
 
     def __init__(
         self,
@@ -158,6 +183,7 @@ class OffCpuProfiler(SystemProfilerBase):
         offcpu_categorize: bool = True,
         offcpu_filter: str = DEFAULT_OFFCPU_FILTER,
         offcpu_go_io: bool = True,
+        offcpu_python: bool = True,
         offcpu_path: Optional[str] = None,
         offcpu_verbose: bool = False,
         min_duration: int = 0,
@@ -170,6 +196,7 @@ class OffCpuProfiler(SystemProfilerBase):
         self._categorize = offcpu_categorize
         self._filter = offcpu_filter
         self._go_io = offcpu_go_io
+        self._python_offcpu = offcpu_python
         self._offcpu_path = offcpu_path
         self._verbose = offcpu_verbose
         prefix = random_prefix()
@@ -265,6 +292,7 @@ class OffCpuProfiler(SystemProfilerBase):
             "offcpu_categorize": self._categorize,
             "offcpu_filter": self._filter,
             "offcpu_go_io": self._go_io,
+            "offcpu_python": self._python_offcpu,
         }
 
     def start(self) -> None:
@@ -350,14 +378,190 @@ class OffCpuProfiler(SystemProfilerBase):
         assert found
         return found[0]
 
+    def _discover_python_processes(self) -> List[Process]:
+        """Discover CPython processes eligible for off-CPU py-spy / asyncio stack collection."""
+        if not self._python_offcpu:
+            return []
+        try:
+            if self._profiler_state.processes_to_profile:
+                candidates = [
+                    p
+                    for p in self._profiler_state.processes_to_profile
+                    if search_proc_maps(p, DETECTED_PYTHON_PROCESSES_REGEX) is not None
+                ]
+            else:
+                candidates = list(pgrep_maps(DETECTED_PYTHON_PROCESSES_REGEX))
+        except Exception:
+            logger.debug("Failed to discover Python processes for off-CPU profiling", exc_info=True)
+            return []
+
+        max_procs = (
+            self._profiler_state.max_processes_per_profiler
+            if self._profiler_state.max_processes_per_profiler > 0
+            else self._MAX_PYTHON_PROCESSES
+        )
+        selected: List[Process] = []
+        my_pid = os.getpid()
+        for proc in candidates:
+            if len(selected) >= max_procs:
+                break
+            try:
+                if proc.pid == my_pid:
+                    continue
+                if process_comm(proc) == "gprofiler":
+                    continue
+                cmdline = " ".join(proc.cmdline())
+                if any(item in cmdline for item in _BLACKLISTED_PYTHON_PROCS):
+                    continue
+                if is_process_basename_matching(proc, r"^pypy"):
+                    continue
+                selected.append(proc)
+            except (NoSuchProcess, OSError):
+                continue
+        return selected
+
+    def _start_pyspy_offcpu_workers(self, procs: List[Process]) -> List[Tuple[int, str, Popen, Path]]:
+        if not procs:
+            return []
+        try:
+            pyspy_bin = resource_path(self.PYSPY_RESOURCE)
+        except Exception:
+            return []
+        if not os.path.exists(pyspy_bin):
+            return []
+
+        workers: List[Tuple[int, str, Popen, Path]] = []
+        for proc in procs:
+            try:
+                comm = process_comm(proc) or "python"
+                out_path = Path(self._profiler_state.storage_dir) / f"offcpu_pyspy.{random_prefix()}.{proc.pid}.raw"
+                cmd = [
+                    pyspy_bin,
+                    "record",
+                    "--offcpu",
+                    "--nonblocking",
+                    "-r",
+                    str(self._frequency),
+                    "-d",
+                    str(self._duration),
+                    "--format",
+                    "raw",
+                    "-F",
+                    "-p",
+                    str(proc.pid),
+                    "-o",
+                    str(out_path),
+                ]
+                subproc = start_process(cmd)
+                workers.append((proc.pid, comm, subproc, out_path))
+            except Exception:
+                logger.debug(f"Failed to start py-spy --offcpu for pid {proc.pid}", exc_info=True)
+        return workers
+
+    def _collect_pyspy_offcpu_workers(
+        self,
+        workers: List[Tuple[int, str, Popen, Path]],
+        *,
+        abort: bool = False,
+    ) -> Dict[int, StackToSampleCount]:
+        results: Dict[int, StackToSampleCount] = {}
+        for pid, comm, subproc, out_path in workers:
+            try:
+                if abort:
+                    if subproc.poll() is None:
+                        subproc.terminate()
+                    reap_process(subproc)
+                else:
+                    if subproc.poll() is None:
+                        try:
+                            subproc.wait(timeout=self._PYSPY_COLLECT_TIMEOUT_S)
+                        except Exception:
+                            subproc.terminate()
+                    exit_code, _stdout, stderr = reap_process(subproc)
+                    if exit_code == 0 and out_path.exists():
+                        raw_text = out_path.read_text(encoding="utf-8", errors="replace")
+                        stacks = parse_pyspy_offcpu_text(
+                            raw_text,
+                            comm=comm,
+                            sample_rate_hz=self._frequency,
+                            categorize=self._categorize,
+                            filter_spec=self._filter,
+                        )
+                        if stacks:
+                            results[pid] = stacks
+                    elif exit_code != 0:
+                        logger.debug(f"py-spy --offcpu exited with {exit_code} for pid {pid}: {stderr!r}")
+            except Exception:
+                logger.debug(f"Failed to collect py-spy --offcpu output for pid {pid}", exc_info=True)
+            finally:
+                cleanup_process_reference(subproc)
+                out_path.unlink(missing_ok=True)
+        return results
+
+    def _collect_asyncio_offcpu_dumps(self, procs: List[Process]) -> Dict[int, StackToSampleCount]:
+        """Pick up and consume `/tmp/gprofiler-asyncio-offcpu-<nspid>.*.col` dumps from Python containers."""
+        results: Dict[int, StackToSampleCount] = {}
+        for proc in procs:
+            pid = proc.pid
+            try:
+                comm = process_comm(proc) or "python"
+            except Exception:
+                comm = "python"
+
+            patterns: List[str] = []
+            try:
+                nspid = get_process_nspid(pid)
+                patterns.append(f"/proc/{pid}/root/tmp/gprofiler-asyncio-offcpu-{nspid}.*.col")
+            except Exception:
+                pass
+            for fallback in (
+                f"/proc/{pid}/root/tmp/gprofiler-asyncio-offcpu-{pid}.*.col",
+                f"/tmp/gprofiler-asyncio-offcpu-{pid}.*.col",
+            ):
+                if fallback not in patterns:
+                    patterns.append(fallback)
+
+            seen_files: Set[str] = set()
+            merged: StackToSampleCount = Counter()
+            for pattern in patterns:
+                for path_str in sorted(glob.glob(pattern)):
+                    if path_str.endswith(".tmp") or path_str in seen_files:
+                        continue
+                    seen_files.add(path_str)
+                    try:
+                        text = Path(path_str).read_text(encoding="utf-8", errors="replace")
+                        Path(path_str).unlink(missing_ok=True)
+                        parsed = parse_asyncio_offcpu_text(
+                            text,
+                            comm=comm,
+                            categorize=self._categorize,
+                            filter_spec=self._filter,
+                        )
+                        merged.update(parsed)
+                    except OSError:
+                        continue
+            if merged:
+                results[pid] = merged
+        return results
+
     def snapshot(self) -> ProcessToProfileData:
         if not self._is_running():
             logger.warning("Off-CPU eBPF profiler not running, restarting...")
             self.stop()
             self.start()
 
-        if self._profiler_state.stop_event.wait(self._duration):
-            raise StopEventSetException
+        python_procs = self._discover_python_processes() if self._python_offcpu else []
+        pyspy_workers = self._start_pyspy_offcpu_workers(python_procs)
+
+        try:
+            if self._profiler_state.stop_event.wait(self._duration):
+                self._collect_pyspy_offcpu_workers(pyspy_workers, abort=True)
+                raise StopEventSetException
+        except StopEventSetException:
+            raise
+        except Exception:
+            self._collect_pyspy_offcpu_workers(pyspy_workers, abort=True)
+            raise
 
         assert self._process is not None
         if self._go_io:
@@ -379,6 +583,33 @@ class OffCpuProfiler(SystemProfilerBase):
             categorize=self._categorize,
             filter_spec=self._filter,
         )
+
+        # Merge py-spy --offcpu Python stacks (Python 3.6–3.14, zero app config).
+        pyspy_results = self._collect_pyspy_offcpu_workers(pyspy_workers)
+        for pid, py_stacks in pyspy_results.items():
+            existing = pid_to_stacks.get(pid)
+            if existing:
+                has_perf_py = any("py::" in s for s in existing)
+                if not has_perf_py:
+                    # Keep kernel disk/network/pipe/vfs I/O stacks; replace symbolless C wait stacks with Python stacks.
+                    kept: StackToSampleCount = Counter(
+                        {s: v for s, v in existing.items() if any(cat in s for cat in self._KERNEL_IO_CATEGORIES)}
+                    )
+                    kept.update(py_stacks)
+                    pid_to_stacks[pid] = kept
+                else:
+                    existing.update(py_stacks)
+            else:
+                pid_to_stacks[pid] = py_stacks
+
+        # Merge asyncio coroutine off-CPU stacks if any Python process enabled the asyncio sampler hook.
+        if python_procs:
+            asyncio_results = self._collect_asyncio_offcpu_dumps(python_procs)
+            for pid, async_stacks in asyncio_results.items():
+                if pid in pid_to_stacks:
+                    pid_to_stacks[pid].update(async_stacks)
+                else:
+                    pid_to_stacks[pid] = async_stacks
 
         profiles: ProcessToProfileData = {}
         for pid, stacks in pid_to_stacks.items():

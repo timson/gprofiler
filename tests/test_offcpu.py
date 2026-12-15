@@ -36,12 +36,15 @@ from gprofiler.utils.offcpu_symbolizer import (
     OffCpuSymbolizer,
     batch_resolve_elf64_symbols,
     classify_offcpu_stack,
+    classify_python_offcpu_stack,
+    parse_asyncio_offcpu_text,
     parse_elf64_index,
     parse_elf64_symbols,
     parse_kallsyms_text,
     parse_offcpu_dump,
     parse_perf_map_text,
     parse_proc_maps_text,
+    parse_pyspy_offcpu_text,
     should_keep_offcpu_category,
 )
 
@@ -241,7 +244,7 @@ def test_offcpu_profiler_command_metadata_and_snapshot(tmp_path: Path) -> None:
 
     with patch.object(state.stop_event, "wait", return_value=False), patch.object(
         profiler, "_refresh_go_probes_file", return_value=0
-    ):
+    ), patch.object(profiler, "_discover_python_processes", return_value=[]):
         result = profiler.snapshot()
 
     assert 777 in result
@@ -261,6 +264,7 @@ def test_offcpu_mode_selected_by_factory(tmp_path: Path) -> None:
         "offcpu_categorize": True,
         "offcpu_filter": "all",
         "offcpu_go_io": True,
+        "offcpu_python": True,
         "offcpu_path": "/usr/local/bin/offcpu",
         "offcpu_verbose": False,
         "frequency": 11,
@@ -517,3 +521,76 @@ def test_find_go_symbol_file_offsets_in_stripped_go120_elf(tmp_path: Path) -> No
         "runtime.netpollblockcommit": 0x1080,
         "runtime.netpollready": 0x10C0,
     }
+
+
+def test_python_offcpu_classification_and_parsing() -> None:
+    assert classify_python_offcpu_stack(
+        ["handle (app/views.py:10)", "execute (pymysql/cursors.py:140)", "read (socket.py:700)"]
+    ) == ("[io:py_network]", "io")
+    assert classify_python_offcpu_stack(["run (app/job.py:5)", "wait (subprocess.py:1274)"]) == ("[io:py_disk]", "io")
+    assert classify_python_offcpu_stack(["worker (app/q.py:8)", "wait (threading.py:337)"]) == (
+        "[wait:py_lock]",
+        "lock",
+    )
+    assert classify_python_offcpu_stack(["main (app.py:1)", "select (selectors.py:435)"]) == ("[wait:py_idle]", "idle")
+    assert classify_python_offcpu_stack(
+        ["Thread.run (threading.py:1014)", "_worker (concurrent/futures/thread.py:97)"]
+    ) == ("[wait:py_idle]", "idle")
+    assert classify_python_offcpu_stack(["fetch (app/client.py:22)", "get (httpx/_client.py:1750)"], is_async=True) == (
+        "[io:py_async_network]",
+        "io",
+    )
+    assert classify_python_offcpu_stack(["heartbeat (app/bg.py:9)", "sleep (asyncio/tasks.py:660)"], is_async=True) == (
+        "[wait:py_async_sleep]",
+        "idle",
+    )
+
+    raw_pyspy = (
+        "handle (app/views.py:10);execute (pymysql/cursors.py:140) 5\n"
+        "main (app.py:1);EpollSelector.select (selectors.py:435) 20\n"
+        "Thread.run (threading.py:1014);_worker (concurrent/futures/thread.py:97) 50\n"
+    )
+    parsed = parse_pyspy_offcpu_text(
+        raw_pyspy, comm="python", sample_rate_hz=10, categorize=True, filter_spec="no-idle"
+    )
+    assert parsed == {
+        "python;[io:py_network];handle (app/views.py:10)_[p];execute (pymysql/cursors.py:140)_[p]": 500_000
+    }
+
+    raw_async = (
+        "fetch_orders (app/api.py:42);get (httpx/_client.py:1750) 250000\n"
+        "ticker (app/bg.py:10);sleep (asyncio/tasks.py:660) 900000\n"
+    )
+    parsed_async = parse_asyncio_offcpu_text(raw_async, comm="python", categorize=True, filter_spec="no-idle")
+    assert parsed_async == {
+        "python;[io:py_async_network];fetch_orders (app/api.py:42)_[p];get (httpx/_client.py:1750)_[p]": 250_000
+    }
+
+
+def test_python_asyncio_offcpu_sampler_end_to_end(tmp_path: Path) -> None:
+    import asyncio
+
+    from gprofiler import python_asyncio_offcpu
+
+    async def _run() -> None:
+        python_asyncio_offcpu.start(interval_s=0.02, dump_sec=0.05, output_dir=str(tmp_path))
+        try:
+            evt = asyncio.Event()
+
+            async def _wait_for_io() -> None:
+                await evt.wait()
+
+            task = asyncio.create_task(_wait_for_io())
+            await asyncio.sleep(0.12)
+            evt.set()
+            await task
+        finally:
+            python_asyncio_offcpu.stop()
+
+    asyncio.run(_run())
+
+    col_files = list(tmp_path.glob("gprofiler-asyncio-offcpu-*.col"))
+    assert col_files, "Expected asyncio off-CPU dump file to be flushed"
+    combined = "\n".join(p.read_text(encoding="utf-8") for p in col_files)
+    parsed = parse_asyncio_offcpu_text(combined, comm="python", categorize=True, filter_spec="no-idle")
+    assert any("_wait_for_io" in stack and "[wait:py_async_lock]" in stack for stack in parsed)

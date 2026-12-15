@@ -351,6 +351,13 @@ class PySpyProfiler(SpawningProcessProfilerBase):
         if process.pid == os.getpid():
             return True
 
+        # Avoid profiling sibling gProfiler instances (e.g., cpu and offcpu running side-by-side).
+        try:
+            if process_comm(process) == "gprofiler":
+                return True
+        except Exception:
+            pass
+
         # Skip short-lived processes - if a process is younger than min_duration,
         # it's likely to exit before profiling completes
         if self._min_duration > 0:

@@ -34,7 +34,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from granulate_utils.linux.ns import get_process_nspid
 
-from gprofiler.gprofiler_types import ProcessToStackSampleCounters
+from gprofiler.gprofiler_types import ProcessToStackSampleCounters, StackToSampleCount
 from gprofiler.log import get_logger_adapter
 from gprofiler.utils.demangle import demangle_symbol
 from gprofiler.utils.go_symbols import (
@@ -979,11 +979,21 @@ def should_keep_offcpu_category(label: str, group: str, filter_spec: str) -> boo
             return True
         if tok == "io" and group == "io":
             return True
-        if tok == "disk" and label == "[io:disk]":
+        if tok == "disk" and label in ("[io:disk]", "[io:py_disk]", "[io:py_async_disk]"):
             return True
-        if tok in ("network", "net") and label in ("[io:network]", "[io:go_net_read]", "[io:go_net_write]"):
+        if tok in ("network", "net") and label in (
+            "[io:network]",
+            "[io:go_net_read]",
+            "[io:go_net_write]",
+            "[io:py_network]",
+            "[io:py_async_network]",
+        ):
             return True
         if tok == "go" and label in ("[io:go_net_read]", "[io:go_net_write]"):
+            return True
+        if tok in ("python", "py") and (label.startswith("[io:py_") or label.startswith("[wait:py_")):
+            return True
+        if tok in ("async", "asyncio") and (label.startswith("[io:py_async_") or label.startswith("[wait:py_async_")):
             return True
         if tok == "vfs" and label == "[io:vfs]":
             return True
@@ -1085,3 +1095,220 @@ def parse_offcpu_dump(
             pid_to_stacks[pid][";".join(frames)] += total_us
 
     return pid_to_stacks
+
+
+_PY_IDLE_LEAF_SUBSTRINGS = (
+    "selectors.py:",
+    "asyncio/base_events.py:",
+    "asyncio/runners.py:",
+    "time.sleep",
+)
+
+_PY_NETWORK_IO_SUBSTRINGS = (
+    "socket.py:",
+    "ssl.py:",
+    "http/client.py:",
+    "urllib",
+    "requests/",
+    "httpx/",
+    "aiohttp/",
+    "httpcore/",
+    "anyio/",
+    "h11/",
+    "h2/",
+    "websockets/",
+    "pymysql",
+    "mysqldb",
+    "mysql/",
+    "psycopg",
+    "asyncpg/",
+    "aiomysql/",
+    "sqlite3",
+    "aiosqlite",
+    "sqlalchemy/",
+    "redis/",
+    "pymongo/",
+    "motor/",
+    "grpc/",
+    "paramiko/",
+    "clickhouse_",
+    "pika/",
+    "kafka/",
+    "boto3/",
+    "botocore/",
+    "dns/",
+    "pycares/",
+    "zeroconf/",
+    "pychromecast/",
+    "uvicorn/",
+    "starlette/",
+    "fastapi/",
+    "asyncio/streams.py:",
+    "asyncio/selector_events.py:",
+    "asyncio/sslproto.py:",
+)
+
+_PY_DISK_IO_SUBSTRINGS = (
+    "subprocess.py:",
+    "shutil.py:",
+    "pathlib.py:",
+    "gzip.py:",
+    "tarfile.py:",
+    "zipfile.py:",
+    "shelve.py:",
+    "dbm/",
+    "pickle.py:",
+    "aiofiles/",
+    "_io.",
+    "/io.py:",
+    "(io.py:",
+    "os.py:",
+)
+
+_PY_LOCK_SUBSTRINGS = (
+    "threading.py:",
+    "queue.py:",
+    "multiprocessing/synchronize.py:",
+    "multiprocessing/connection.py:",
+    "logging/handlers.py:",
+    "concurrent/futures/_base.py:",
+    "asyncio/locks.py:",
+    "asyncio/queues.py:",
+    "asyncio/futures.py:",
+)
+
+
+def classify_python_offcpu_stack(frames: Sequence[str], *, is_async: bool = False) -> Tuple[str, str]:
+    """
+    Classify a Python off-CPU stack (from `py-spy --offcpu` or `asyncio` coroutine sampler)
+    into `(category_frame_label, group)`.
+    """
+    if not frames:
+        return ("[wait:py_async_other]" if is_async else "[wait:py_other]", "other")
+
+    leaf_lower = frames[-1].lower()
+    # Idle event loops, idle thread pool workers sitting at `_worker`, and explicit `sleep(...)`.
+    if (
+        any(sub in leaf_lower for sub in _PY_IDLE_LEAF_SUBSTRINGS)
+        or ("concurrent/futures/thread.py:" in leaf_lower and "_worker" in leaf_lower)
+        or ("asyncio/tasks.py:" in leaf_lower and "sleep" in leaf_lower)
+    ):
+        return ("[wait:py_async_sleep]" if is_async else "[wait:py_idle]", "idle")
+
+    # Inspect leaf-to-root for I/O or lock frames.
+    lowered = [f.lower() for f in reversed(frames)]
+    for frame in lowered:
+        if any(sub in frame for sub in _PY_NETWORK_IO_SUBSTRINGS):
+            return ("[io:py_async_network]" if is_async else "[io:py_network]", "io")
+    for frame in lowered:
+        if any(sub in frame for sub in _PY_DISK_IO_SUBSTRINGS):
+            return ("[io:py_async_disk]" if is_async else "[io:py_disk]", "io")
+    for frame in lowered:
+        if any(sub in frame for sub in _PY_LOCK_SUBSTRINGS):
+            return ("[wait:py_async_lock]" if is_async else "[wait:py_lock]", "lock")
+
+    return ("[wait:py_async_other]" if is_async else "[wait:py_other]", "other")
+
+
+def _annotate_python_frame(frame: str) -> str:
+    if frame.endswith(("_[p]", "_[pn]", "_[k]")):
+        return frame
+    return f"{frame}_[p]"
+
+
+def parse_pyspy_offcpu_text(
+    text: str,
+    comm: str,
+    sample_rate_hz: int,
+    *,
+    categorize: bool = True,
+    filter_spec: str = "all",
+) -> StackToSampleCount:
+    """
+    Parse `py-spy record --offcpu --format raw` output into microsecond-weighted collapsed stacks.
+    """
+    us_per_sample = max(1, 1_000_000 // max(1, sample_rate_hz))
+    apply_filter = filter_spec.strip().lower() not in ("", "all")
+    result: StackToSampleCount = Counter()
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        sep = stripped.rfind(" ")
+        if sep <= 0:
+            continue
+        stack_part = stripped[:sep].strip()
+        count_part = stripped[sep + 1 :].strip()
+        if not stack_part:
+            continue
+        try:
+            count = int(count_part)
+        except ValueError:
+            continue
+        if count <= 0:
+            continue
+
+        raw_frames = [f for f in stack_part.split(";") if f]
+        if not raw_frames:
+            continue
+
+        label, group = classify_python_offcpu_stack(raw_frames, is_async=False)
+        if apply_filter and not should_keep_offcpu_category(label, group, filter_spec):
+            continue
+
+        out_frames = [comm]
+        if categorize:
+            out_frames.append(label)
+        out_frames.extend(_annotate_python_frame(f) for f in raw_frames)
+        result[";".join(out_frames)] += count * us_per_sample
+
+    return result
+
+
+def parse_asyncio_offcpu_text(
+    text: str,
+    comm: str,
+    *,
+    categorize: bool = True,
+    filter_spec: str = "all",
+) -> StackToSampleCount:
+    """
+    Parse microsecond-weighted collapsed lines from `/tmp/gprofiler-asyncio-offcpu-<nspid>.*.col`.
+    """
+    apply_filter = filter_spec.strip().lower() not in ("", "all")
+    result: StackToSampleCount = Counter()
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        sep = stripped.rfind(" ")
+        if sep <= 0:
+            continue
+        stack_part = stripped[:sep].strip()
+        us_part = stripped[sep + 1 :].strip()
+        if not stack_part:
+            continue
+        try:
+            total_us = int(us_part)
+        except ValueError:
+            continue
+        if total_us <= 0:
+            continue
+
+        raw_frames = [f for f in stack_part.split(";") if f]
+        if not raw_frames:
+            continue
+
+        label, group = classify_python_offcpu_stack(raw_frames, is_async=True)
+        if apply_filter and not should_keep_offcpu_category(label, group, filter_spec):
+            continue
+
+        out_frames = [comm]
+        if categorize:
+            out_frames.append(label)
+        out_frames.extend(_annotate_python_frame(f) for f in raw_frames)
+        result[";".join(out_frames)] += total_us
+
+    return result

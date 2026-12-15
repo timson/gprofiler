@@ -27,6 +27,7 @@ RUN ./prepare_machine-unknown-linux-musl.sh
 COPY scripts/pyspy_build.sh .
 COPY scripts/pyspy_commit.txt .
 COPY scripts/pyspy_tag.txt .
+COPY scripts/pyspy_offcpu.patch .
 RUN ./pyspy_build.sh
 RUN mv "/tmp/py-spy/target/$(uname -m)-unknown-linux-musl/release/py-spy" /tmp/py-spy/py-spy
 

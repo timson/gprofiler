@@ -1,0 +1,61 @@
+diff --git a/src/config.rs b/src/config.rs
+index 70985fe..fd14ee3 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -43,6 +43,8 @@ pub struct Config {
+     #[doc(hidden)]
+     pub include_idle: bool,
+     #[doc(hidden)]
++    pub offcpu_only: bool,
++    #[doc(hidden)]
+     pub include_thread_ids: bool,
+     #[doc(hidden)]
+     pub collect_thread_names: bool,
+@@ -144,6 +146,7 @@ impl Default for Config {
+             type_checks: TypesConfig::Disabled,
+             gil_only: false,
+             include_idle: false,
++            offcpu_only: false,
+             include_thread_ids: false,
+             collect_thread_names: true,
+             hide_progress: false,
+@@ -292,6 +295,12 @@ impl Config {
+             )
+             .arg(gil.clone())
+             .arg(idle.clone())
++            .arg(
++                Arg::new("offcpu")
++                    .long("offcpu")
++                    .help("Only include stack traces for off-CPU (sleeping/blocked) threads")
++                    .action(ArgAction::SetTrue),
++            )
+             .arg(
+                 Arg::new("capture")
+                     .long("capture")
+@@ -471,6 +480,9 @@ impl Config {
+                     .map(|vals| vals.map(|v| v.to_owned()).collect());
+                 config.gil_only = matches.get_flag("gil");
+                 config.include_idle = matches.get_flag("idle");
++                if subcommand == "record" {
++                    config.offcpu_only = matches.get_flag("offcpu");
++                }
+             }
+             _ => {}
+         }
+diff --git a/src/main.rs b/src/main.rs
+index c28f0ac..35b721a 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -267,7 +267,11 @@ fn record_samples(pid: remoteprocess::Pid, config: &Config) -> Result<(), Error>
+         }
+ 
+         for trace in sample.traces.iter_mut() {
+-            if !(config.include_idle || trace.active) {
++            if config.offcpu_only {
++                if trace.active {
++                    continue;
++                }
++            } else if !(config.include_idle || trace.active) {
+                 continue;
+             }
+ 
