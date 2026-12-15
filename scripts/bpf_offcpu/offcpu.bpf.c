@@ -22,9 +22,9 @@
 
 #if defined(__TARGET_ARCH_x86)
 typedef struct pt_regs offcpu_pt_regs;
-#define GO_ABI_ARG1(ctx) ((ctx)->ax)
-#define GO_ABI_ARG2(ctx) ((ctx)->bx)
-#define GO_ABI_ARG3(ctx) ((ctx)->cx)
+#define GO_ABI_ARG1(ctx) ((ctx)->rax)
+#define GO_ABI_ARG2(ctx) ((ctx)->rbx)
+#define GO_ABI_ARG3(ctx) ((ctx)->rcx)
 #elif defined(__TARGET_ARCH_arm64)
 typedef struct user_pt_regs offcpu_pt_regs;
 #define GO_ABI_ARG1(ctx) ((ctx)->regs[0])
