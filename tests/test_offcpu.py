@@ -298,6 +298,23 @@ def test_offcpu_container_nspid_python_perf_map(tmp_path: Path) -> None:
     }
 
 
+def test_mutex_lock_is_scoped_per_profiling_mode() -> None:
+    from gprofiler.utils import grab_gprofiler_mutex
+
+    acquired: List[str] = []
+
+    def _fake_run_in_ns(_ns: List[str], fn: object) -> None:
+        fn()  # type: ignore[operator]
+
+    with patch("gprofiler.utils.run_in_ns_wrapper", side_effect=_fake_run_in_ns), patch(
+        "gprofiler.utils.try_acquire_mutex", side_effect=acquired.append
+    ):
+        assert grab_gprofiler_mutex("cpu") is True
+        assert grab_gprofiler_mutex("offcpu") is True
+
+    assert acquired == ["\x00gprofiler_lock", "\x00gprofiler_lock_offcpu"]
+
+
 def test_hwmetrics_removed_from_profile_header() -> None:
     enrichment_options = EnrichmentOptions(
         profile_api_version=None,

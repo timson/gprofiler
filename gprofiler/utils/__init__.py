@@ -428,21 +428,23 @@ def assert_program_installed(program: str) -> None:
         raise ProgramMissingException(program)
 
 
-def grab_gprofiler_mutex() -> bool:
+def grab_gprofiler_mutex(profiling_mode: str = "cpu") -> bool:
     """
-    Implements a basic, system-wide mutex for gProfiler, to make sure we don't run 2 instances simultaneously.
+    Implements a basic, system-wide mutex for gProfiler, to make sure we don't run 2 instances
+    of the same profiling mode simultaneously (while allowing e.g. `cpu` and `offcpu` to run
+    side-by-side on the same host).
     The mutex is implemented by a Unix domain socket bound to an address in the abstract namespace of the init
     network namespace. This provides automatic cleanup when the process goes down, and does not make any assumption
     on filesystem structure (as happens with file-based locks).
     In order to see who's holding the lock now, you can run "sudo netstat -xp | grep gprofiler".
     """
-    GPROFILER_LOCK = "\x00gprofiler_lock"
+    lock_name = "\x00gprofiler_lock" if profiling_mode == "cpu" else f"\x00gprofiler_lock_{profiling_mode}"
 
     try:
-        run_in_ns_wrapper(["net"], lambda: try_acquire_mutex(GPROFILER_LOCK))
+        run_in_ns_wrapper(["net"], lambda: try_acquire_mutex(lock_name))
     except CouldNotAcquireMutex:
         print(
-            "Could not acquire gProfiler's lock. Is it already running?"
+            f"Could not acquire gProfiler's lock for mode '{profiling_mode}'. Is it already running?"
             " Try 'sudo netstat -xp | grep gprofiler' to see which process holds the lock.",
             file=sys.stderr,
         )
