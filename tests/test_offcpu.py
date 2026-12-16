@@ -18,8 +18,10 @@ import signal
 import struct
 from pathlib import Path
 from threading import Event
-from typing import List, Tuple
+from typing import Any, List, Tuple
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from gprofiler.consts import OFFCPU_PROFILING_MODE
 from gprofiler.gprofiler_types import UserArgs
@@ -746,3 +748,72 @@ def test_cgroup_discovery_system_exclusions_and_k8s_policy(tmp_path: Path) -> No
     assert gke_pod_dir.stat().st_ino not in res.cgroup_ids
     assert ctd_dir.stat().st_ino not in res.cgroup_ids
     assert res.allowed_pids == {700}
+
+
+def test_compact_kernel_symbolizer_streaming(tmp_path: Path) -> None:
+    import array
+
+    kallsyms = tmp_path / "kallsyms"
+    kallsyms.write_text(
+        "0000000000000000 T zero_sym\n"
+        "ffffffff81002000 T schedule\n"
+        "ffffffff81001000 t __switch_to\n"
+        "ffffffff81003000 D data_sym\n"
+        "ffffffff81004000 W tcp_recvmsg\n",
+        encoding="utf-8",
+    )
+    ksym = KernelSymbolizer.from_proc(str(kallsyms))
+    assert isinstance(ksym._addrs, array.array)
+    assert isinstance(ksym._offsets, array.array)
+    assert isinstance(ksym._names_blob, bytes)
+    assert ksym.resolve(0xFFFFFFFF81001010) == "__switch_to_[k]"
+    assert ksym.resolve(0xFFFFFFFF81002050) == "schedule_[k]"
+    assert ksym.resolve(0xFFFFFFFF81004020) == "tcp_recvmsg_[k]"
+    assert ksym.resolve(0xFFFFFFFF81000100) == "[unknown]_[k]"
+
+
+def test_perf_process_no_buildid_and_memory_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
+    from threading import Event
+
+    from gprofiler.utils.perf_process import PerfProcess
+
+    monkeypatch.setattr("gprofiler.utils.perf_process.perf_path", lambda: "/usr/bin/perf")
+    pp = PerfProcess(
+        frequency=11,
+        stop_event=Event(),
+        output_path="/tmp/perf.fp",
+        is_dwarf=False,
+        inject_jit=False,
+        extra_args=[],
+        processes_to_profile=None,
+        switch_timeout_s=180,
+    )
+    cmd = pp._get_perf_cmd()
+    assert "-B" in cmd
+    assert pp._memory_restart_threshold_bytes == 64 * 1024 * 1024
+    assert pp._RESTART_AFTER_S == 300
+
+
+def test_cri_k3s_socket_and_local_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from granulate_utils.containers import cri
+    from granulate_utils.linux import ns
+
+    from gprofiler.containers_client import _ensure_k3s_cri_support
+
+    _ensure_k3s_cri_support()
+    assert "/run/k3s/containerd/containerd.sock" in cri.RUNTIMES
+
+    # When /proc/1/root does not exist, _get_client must fall back to the container-local path.
+    local_sock = tmp_path / "containerd.sock"
+    local_sock.write_text("", encoding="utf-8")
+    tried_uris: list[str] = []
+
+    def fake_try(uri: str, client_cls: object) -> Any:
+        tried_uris.append(uri)
+        return "fake-client" if client_cls is cri.V1Client else None
+
+    monkeypatch.setattr(ns, "HOST_ROOT_PREFIX", str(tmp_path / "nonexistent_proc1_root"))
+    monkeypatch.setattr(cri, "_try_cri_client", fake_try)
+    result: Any = cri._get_client(str(local_sock))
+    assert result == "fake-client"
+    assert tried_uris == [f"unix://{local_sock}"]

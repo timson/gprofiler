@@ -16,19 +16,30 @@
 #
 set -euo pipefail
 
-if [[ ("$#" -gt 0 && "$1" == "--fast") || ("$#" -gt 1 && "$2" == "--fast") ]]; then
-    with_staticx=false
-    shift
-else
-    with_staticx=true
-fi
+with_staticx=true
+with_proxy=""
+pyinstaller_mode="${PYINSTALLER_MODE:-onefile}"
 
-if [[ ("$#" -gt 0 && "$1" == "--proxy") || ("$#" -gt 1 && "$2" == "--proxy") ]]; then
-    with_proxy="files.pythonhosted.org pypi.org"
-    shift
-else
-    with_proxy=""
-fi
+while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+        --fast)
+            with_staticx=false
+            shift
+            ;;
+        --onedir)
+            pyinstaller_mode=onedir
+            with_staticx=false
+            shift
+            ;;
+        --proxy)
+            with_proxy="files.pythonhosted.org pypi.org"
+            shift
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
 
 # rust:1.100.1-alpine3.24
 PYSPY_RUST_BUILDER_VERSION=@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915
@@ -55,8 +66,14 @@ GPROFILER_BUILDER=@sha256:be65f488b7764ad3638f236b7b515b3678369a5124c47b8d32916d
 # node-package-builder-glibc - centos/devtoolset-7-toolchain-centos7:latest
 NODE_PACKAGE_BUILDER_GLIBC=centos/devtoolset-7-toolchain-centos7@sha256:24d4c230cb1fe8e68cefe068458f52f69a1915dd6f6c3ad18aa37c2b8fa3e4e1
 
-mkdir -p build/x86_64
-docker buildx build -f executable.Dockerfile --output type=local,dest=build/x86_64/ \
+if [ "$pyinstaller_mode" = "onedir" ]; then
+    output_dir="build/x86_64/onedir"
+    rm -rf "$output_dir"
+else
+    output_dir="build/x86_64"
+fi
+mkdir -p "$output_dir"
+docker buildx build -f executable.Dockerfile --output "type=local,dest=${output_dir}/" \
     --build-arg RBSPY_RUST_BUILDER_VERSION=$RBSPY_RUST_BUILDER_VERSION \
     --build-arg PYSPY_RUST_BUILDER_VERSION=$PYSPY_RUST_BUILDER_VERSION \
     --build-arg PYPERF_BUILDER_UBUNTU=$UBUNTU_VERSION \
@@ -71,5 +88,6 @@ docker buildx build -f executable.Dockerfile --output type=local,dest=build/x86_
     --build-arg NODE_PACKAGE_BUILDER_MUSL=$AP_BUILDER_ALPINE \
     --build-arg NODE_PACKAGE_BUILDER_GLIBC=$NODE_PACKAGE_BUILDER_GLIBC \
     --build-arg STATICX=$with_staticx \
+    --build-arg PYINSTALLER_MODE=$pyinstaller_mode \
     --build-arg PROXY="$with_proxy" \
     . "$@"

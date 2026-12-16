@@ -16,12 +16,25 @@
 #
 set -euo pipefail
 
-if [ "$#" -gt 0 ] && [ "$1" == "--fast" ]; then
-    with_staticx=false
-    shift
-else
-    with_staticx=true
-fi
+with_staticx=true
+pyinstaller_mode="${PYINSTALLER_MODE:-onefile}"
+
+while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+        --fast)
+            with_staticx=false
+            shift
+            ;;
+        --onedir)
+            pyinstaller_mode=onedir
+            with_staticx=false
+            shift
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
 
 # ubuntu 20.04
 UBUNTU_VERSION=@sha256:82becede498899ec668628e7cb0ad87b6e1c371cb8a1e597d83a47fac21d6af3
@@ -42,7 +55,13 @@ DOTNET_BUILDER=@sha256:525ce79a6f545131df515ce34f7ee086eb18e4d707eff9676b2678f2f
 # Take image from build-prepare stage
 NODE_PACKAGE_BUILDER_GLIBC=build-prepare
 
-mkdir -p build/aarch64
+if [ "$pyinstaller_mode" = "onedir" ]; then
+    output_dir="build/aarch64/onedir"
+    rm -rf "$output_dir"
+else
+    output_dir="build/aarch64"
+fi
+mkdir -p "$output_dir"
 docker buildx build --platform=linux/arm64 \
     --build-arg PYSPY_RUST_BUILDER_VERSION=$PYSPY_RUST_VERSION \
     --build-arg RBSPY_RUST_BUILDER_VERSION=$RBSPY_RUST_VERSION \
@@ -58,4 +77,5 @@ docker buildx build --platform=linux/arm64 \
     --build-arg NODE_PACKAGE_BUILDER_MUSL=$ALPINE_VERSION \
     --build-arg NODE_PACKAGE_BUILDER_GLIBC=$NODE_PACKAGE_BUILDER_GLIBC \
     --build-arg STATICX=$with_staticx \
-    . -f executable.Dockerfile --output type=local,dest=build/aarch64/ "$@"
+    --build-arg PYINSTALLER_MODE=$pyinstaller_mode \
+    . -f executable.Dockerfile --output "type=local,dest=${output_dir}/" "$@"

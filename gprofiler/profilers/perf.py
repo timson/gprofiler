@@ -153,6 +153,14 @@ def add_highest_avg_depth_stacks_per_process(
             dest="perf_memory_restart",
         ),
         ProfilerArgument(
+            "--perf-memory-restart-mb",
+            help="RSS threshold in MiB above which perf record is automatically restarted to reclaim heap memory "
+            "(when memory restart is enabled). Default: %(default)s",
+            type=int,
+            default=64,
+            dest="perf_memory_restart_mb",
+        ),
+        ProfilerArgument(
             "--perf-use-cgroups",
             help="Use cgroup-based profiling instead of PID-based profiling for better reliability. "
             "Profiles the top N cgroups by resource usage, avoiding crashes from invalid PIDs.",
@@ -199,6 +207,7 @@ class SystemProfiler(SystemProfilerBase):
         perf_inject: bool,
         perf_node_attach: bool,
         perf_memory_restart: bool,
+        perf_memory_restart_mb: int = 64,
         perf_use_cgroups: bool = False,
         perf_max_cgroups: int = 50,
         perf_max_docker_containers: int = 0,
@@ -217,6 +226,7 @@ class SystemProfiler(SystemProfilerBase):
         self._node_processes: List[Process] = []
         self._node_processes_attached: List[Process] = []
         self._perf_memory_restart = perf_memory_restart
+        self._perf_memory_restart_bytes = max(perf_memory_restart_mb, 16) * 1024 * 1024
         self._perf_mode = perf_mode
         self._perf_dwarf_stack_size = perf_dwarf_stack_size
         self._perf_inject = perf_inject
@@ -271,6 +281,7 @@ class SystemProfiler(SystemProfilerBase):
                 use_period=use_period,
                 period_value=perf_period,
                 inline=self._perf_inline,
+                memory_restart_threshold_bytes=self._perf_memory_restart_bytes,
             )
             self._perfs.append(self._perf_fp)
         elif perf_mode == "lbr":
@@ -292,6 +303,7 @@ class SystemProfiler(SystemProfilerBase):
                 use_period=use_period,
                 period_value=perf_period,
                 inline=self._perf_inline,
+                memory_restart_threshold_bytes=self._perf_memory_restart_bytes,
             )
             self._perfs.append(self._perf_fp)
         else:
@@ -315,6 +327,7 @@ class SystemProfiler(SystemProfilerBase):
                 use_period=use_period,
                 period_value=perf_period,
                 inline=self._perf_inline,
+                memory_restart_threshold_bytes=self._perf_memory_restart_bytes,
             )
             self._perfs.append(self._perf_dwarf)
         else:

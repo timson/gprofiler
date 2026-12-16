@@ -19,6 +19,6 @@ ARCH="x86_64"
 if [ "$#" -gt 0 ] && [ "$1" == "--skip-exe-build" ]; then
     shift
 else
-    ./scripts/build_x86_64_executable.sh
+    ./scripts/build_x86_64_executable.sh --onedir
 fi
 docker buildx build -f container.Dockerfile --build-arg ARCH=$ARCH . "$@"

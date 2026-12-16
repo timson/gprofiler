@@ -13,10 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-from typing import Dict, List, Optional, Set
+import os
+from typing import Any, Dict, List, Optional, Set
 
+from granulate_utils.containers import cri as _granulate_cri
 from granulate_utils.containers.client import ContainersClient
 from granulate_utils.exceptions import NoContainerRuntimesError
+from granulate_utils.linux import ns as _granulate_ns
 from granulate_utils.linux.containers import get_process_container_id
 from psutil import NoSuchProcess, Process
 
@@ -25,9 +28,42 @@ from gprofiler.utils.perf import valid_perf_pid
 
 logger = get_logger_adapter(__name__)
 
+_K3S_CONTAINERD_SOCK = "/run/k3s/containerd/containerd.sock"
+
+
+def _ensure_k3s_cri_support() -> None:
+    """Ensure k3s containerd socket and container-local fallback work even on unpatched granulate-utils."""
+    if _K3S_CONTAINERD_SOCK not in _granulate_cri.RUNTIMES:
+        _granulate_cri.RUNTIMES.insert(1, _K3S_CONTAINERD_SOCK)
+
+    if getattr(_granulate_cri._get_client, "_gprofiler_fallback_wrapped", False):
+        return
+
+    def _get_client_with_fallback(path: str) -> Any:
+        candidate_paths: List[str] = []
+        if os.path.exists(_granulate_ns.HOST_ROOT_PREFIX):
+            host_resolved = _granulate_ns.resolve_host_root_links(path)
+            if os.path.exists(host_resolved):
+                candidate_paths.append(host_resolved)
+        if os.path.exists(path) and path not in candidate_paths:
+            candidate_paths.append(path)
+
+        for candidate in candidate_paths:
+            uri = "unix://" + candidate
+            client = _granulate_cri._try_cri_client(uri, _granulate_cri.V1Client) or _granulate_cri._try_cri_client(
+                uri, _granulate_cri.V1Alpha2Client
+            )
+            if client is not None:
+                return client
+        return None
+
+    _get_client_with_fallback._gprofiler_fallback_wrapped = True  # type: ignore[attr-defined]
+    _granulate_cri._get_client = _get_client_with_fallback
+
 
 class ContainerNamesClient:
     def __init__(self) -> None:
+        _ensure_k3s_cri_support()
         try:
             self._containers_client: Optional[ContainersClient] = ContainersClient()
             logger.info(f"Discovered container runtimes: {self._containers_client.get_runtimes()}")

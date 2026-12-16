@@ -31,8 +31,8 @@ def perf_path() -> str:
 # TODO: automatically disable this profiler if can_i_use_perf_events() returns False?
 class PerfProcess:
     _DUMP_TIMEOUT_S = 5  # timeout for waiting perf to write outputs after signaling (or right after starting)
-    _RESTART_AFTER_S = 3600
-    _PERF_MEMORY_USAGE_THRESHOLD = 512 * 1024 * 1024
+    _RESTART_AFTER_S = 300
+    _PERF_MEMORY_USAGE_THRESHOLD = 64 * 1024 * 1024
     # default number of pages used by "perf record" when perf_event_mlock_kb=516
     # we use double for dwarf.
     _MMAP_SIZES = {"fp": 129, "lbr": 129, "dwarf": 257}
@@ -56,6 +56,7 @@ class PerfProcess:
         period_value: Optional[int] = None,
         call_graph_type: Optional[str] = None,
         inline: bool = False,
+        memory_restart_threshold_bytes: Optional[int] = None,
     ):
         self._start_time = 0.0
         self._frequency = frequency
@@ -64,6 +65,11 @@ class PerfProcess:
         self._type = call_graph_type if call_graph_type is not None else ("dwarf" if is_dwarf else "fp")
         self._inject_jit = inject_jit
         self._inline = inline
+        self._memory_restart_threshold_bytes = (
+            memory_restart_threshold_bytes
+            if memory_restart_threshold_bytes is not None
+            else self._PERF_MEMORY_USAGE_THRESHOLD
+        )
         self._use_cgroups = use_cgroups
         self._max_cgroups = max_cgroups
         self._pid_args = []
@@ -199,6 +205,7 @@ class PerfProcess:
             + sampling_args
             + [
                 "-g",
+                "-B",  # skip build-id caching to reduce perf record heap growth across rotations
                 "-o",
                 self._output_path,
                 f"--switch-output={self._switch_timeout_s}s,signal",
@@ -282,11 +289,11 @@ class PerfProcess:
         perf_rss = Process(self._process.pid).memory_info().rss
         if (
             time.monotonic() - self._start_time >= self._RESTART_AFTER_S
-            and perf_rss >= self._PERF_MEMORY_USAGE_THRESHOLD
+            and perf_rss >= self._memory_restart_threshold_bytes
         ):
-            logger.debug(
+            logger.info(
                 f"Restarting {self._log_name} due to memory exceeding limit",
-                limit_rss=self._PERF_MEMORY_USAGE_THRESHOLD,
+                limit_rss=self._memory_restart_threshold_bytes,
                 perf_rss=perf_rss,
             )
             self.restart()

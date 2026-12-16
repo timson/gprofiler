@@ -14,7 +14,9 @@
 # limitations under the License.
 #
 import concurrent.futures
+import ctypes
 import datetime
+import gc
 import logging
 import logging.config
 import logging.handlers
@@ -26,7 +28,7 @@ import traceback
 from pathlib import Path
 from threading import Event
 from types import TracebackType
-from typing import Iterable, List, Optional, Type, cast
+from typing import Any, Iterable, List, Optional, Type, cast
 
 import configargparse
 import humanfriendly
@@ -440,9 +442,10 @@ class GProfiler:
             logger.warning("External metadata is stale, ignoring it")
             external_app_metadata = {}
 
-        # Generate flamegraph HTML if flamegraph is enabled
+        # Generate flamegraph HTML only when local output files are requested (-o/--output-dir).
+        # Skipping this in upload-only mode avoids double-merging profiles and spawning the `burn` binary every cycle.
         flamegraph_html = None
-        if self._flamegraph:
+        if self._flamegraph and self._output_dir:
             # Create a temporary merged result to generate flamegraph from
             # Use the same logic as merged_result to ensure consistency
             if NoopProfiler.is_noop_profiler(self.system_profiler):
@@ -516,6 +519,8 @@ class GProfiler:
             self._last_diagnostics = time.monotonic()
             log_diagnostics()
 
+        _trim_process_memory()
+
     def run_single(self) -> None:
         with self:
             # In case of single run mode, use the same id for run_id and cycle_id
@@ -550,6 +555,29 @@ class GProfiler:
                     break
 
             self._state.set_cycle_id(None)
+
+
+_LIBC_MALLOC_TRIM: Optional[Any] = None
+_LIBC_MALLOC_TRIM_INIT = False
+
+
+def _trim_process_memory() -> None:
+    """Release cyclic Python objects and ask glibc to return freed heap arenas to the OS."""
+    global _LIBC_MALLOC_TRIM, _LIBC_MALLOC_TRIM_INIT
+    gc.collect()
+    if not _LIBC_MALLOC_TRIM_INIT:
+        _LIBC_MALLOC_TRIM_INIT = True
+        if is_linux():
+            try:
+                libc = ctypes.CDLL("libc.so.6")
+                _LIBC_MALLOC_TRIM = libc.malloc_trim
+            except Exception:
+                _LIBC_MALLOC_TRIM = None
+    if _LIBC_MALLOC_TRIM is not None:
+        try:
+            _LIBC_MALLOC_TRIM(0)
+        except Exception:
+            pass
 
 
 def _submit_profile_logged(

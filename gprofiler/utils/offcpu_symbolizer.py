@@ -23,6 +23,7 @@ Resolves:
   for JIT runtimes) + Rust v0/legacy symbol demangling.
 """
 
+import array
 import bisect
 import functools
 import os
@@ -30,7 +31,7 @@ import struct
 import threading
 from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 from granulate_utils.linux.ns import get_process_nspid
 
@@ -109,10 +110,17 @@ class ElfSymbolTable:
         return None
 
 
-def parse_kallsyms_text(text: str) -> Tuple[Tuple[int, ...], Tuple[str, ...]]:
-    """Parse `/proc/kallsyms` text into sorted `(addresses, names)` tuples."""
-    entries: List[Tuple[int, str]] = []
-    for line in text.splitlines():
+def _parse_kallsyms_lines_compact(lines: Iterable[str]) -> Tuple["array.array[int]", "array.array[int]", bytes]:
+    """
+    Stream-parse `/proc/kallsyms` lines into compact native arrays:
+    - `addrs`: `array('Q')` (8 bytes per symbol)
+    - `offsets`: `array('I')` (4 bytes per symbol, length = len(addrs) + 1)
+    - `names_blob`: single packed UTF-8 `bytes` buffer
+
+    Uses ~4 MiB total for ~150k kernel symbols instead of ~35 MiB of Python tuples/strings.
+    """
+    entries: List[Tuple[int, bytes]] = []
+    for line in lines:
         parts = line.split()
         if len(parts) < 3:
             continue
@@ -125,29 +133,62 @@ def parse_kallsyms_text(text: str) -> Tuple[Tuple[int, ...], Tuple[str, ...]]:
             continue
         if addr == 0:
             continue
-        entries.append((addr, parts[2]))
+        entries.append((addr, parts[2].encode("utf-8", errors="replace")))
 
     if not entries:
-        return (), ()
+        return array.array("Q"), array.array("I", [0]), b""
 
     entries.sort(key=lambda item: item[0])
-    addrs, names = zip(*entries)
-    return tuple(addrs), tuple(names)
+    addrs = array.array("Q")
+    offsets = array.array("I", [0])
+    blob = bytearray()
+    for addr, name_bytes in entries:
+        addrs.append(addr)
+        blob.extend(name_bytes)
+        offsets.append(len(blob))
+    return addrs, offsets, bytes(blob)
+
+
+def parse_kallsyms_text(text: str) -> Tuple[Tuple[int, ...], Tuple[str, ...]]:
+    """Parse `/proc/kallsyms` text into sorted `(addresses, names)` tuples."""
+    addrs, offsets, blob = _parse_kallsyms_lines_compact(text.splitlines())
+    if not addrs:
+        return (), ()
+    names = tuple(blob[offsets[i] : offsets[i + 1]].decode("utf-8", errors="replace") for i in range(len(addrs)))
+    return tuple(addrs), names
 
 
 class KernelSymbolizer:
-    """Resolves kernel instruction pointers using `/proc/kallsyms`."""
+    """Resolves kernel instruction pointers using compact `/proc/kallsyms` arrays."""
 
-    def __init__(self, addrs: Tuple[int, ...] = (), names: Tuple[str, ...] = ()) -> None:
-        self._addrs = addrs
-        self._names = names
+    def __init__(
+        self,
+        addrs: Union[Sequence[int], "array.array[int]"] = (),
+        names: Sequence[str] = (),
+        *,
+        _offsets: Optional["array.array[int]"] = None,
+        _names_blob: Optional[bytes] = None,
+    ) -> None:
+        if _offsets is not None and _names_blob is not None:
+            self._addrs: "array.array[int]" = addrs if isinstance(addrs, array.array) else array.array("Q", addrs)
+            self._offsets = _offsets
+            self._names_blob = _names_blob
+        else:
+            self._addrs = array.array("Q", addrs)
+            offsets = array.array("I", [0])
+            blob = bytearray()
+            for name in names:
+                blob.extend(name.encode("utf-8", errors="replace"))
+                offsets.append(len(blob))
+            self._offsets = offsets
+            self._names_blob = bytes(blob)
 
     @classmethod
     def from_proc(cls, kallsyms_path: str = "/proc/kallsyms") -> "KernelSymbolizer":
         try:
             with open(kallsyms_path, "r", encoding="utf-8", errors="replace") as f:
-                addrs, names = parse_kallsyms_text(f.read())
-            return cls(addrs, names)
+                addrs, offsets, blob = _parse_kallsyms_lines_compact(f)
+            return cls(addrs, _offsets=offsets, _names_blob=blob)
         except OSError:
             logger.debug(f"Could not read {kallsyms_path} for kernel symbolization", exc_info=True)
             return cls()
@@ -161,7 +202,8 @@ class KernelSymbolizer:
         # Guard against wildly out-of-range addresses past the last kernel symbol.
         if idx == len(self._addrs) - 1 and ip - self._addrs[idx] > 0x100000:
             return "[unknown]_[k]"
-        return f"{self._names[idx]}_[k]"
+        sym_name = self._names_blob[self._offsets[idx] : self._offsets[idx + 1]].decode("utf-8", errors="replace")
+        return f"{sym_name}_[k]"
 
 
 def parse_elf64_symbols(file_path: str) -> Optional[ElfSymbolTable]:

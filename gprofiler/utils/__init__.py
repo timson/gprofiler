@@ -129,6 +129,14 @@ def start_process(
 
             # explicitly remove our directory from LD_LIBRARY_PATH
             env["LD_LIBRARY_PATH"] = ""
+    elif is_pyinstaller() and not via_staticx:
+        # When running from a pre-extracted PyInstaller onedir layout (no staticx),
+        # prevent child binaries from inheriting PyInstaller's bundled shared library path.
+        env = env if env is not None else os.environ.copy()
+        if "LD_LIBRARY_PATH_ORIG" in os.environ:
+            env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH_ORIG"]
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
 
     process = Popen(
         cmd,

@@ -276,6 +276,9 @@ COPY gprofiler gprofiler
 # this check in the shell.
 COPY pyi_build.py pyinstaller.spec scripts/check_pyinstaller.sh ./
 
+ARG PYINSTALLER_MODE=onefile
+ENV PYINSTALLER_MODE=${PYINSTALLER_MODE}
+
 RUN pyinstaller pyinstaller.spec \
     && echo \
     && test -f build/pyinstaller/warn-pyinstaller.txt \
@@ -284,7 +287,7 @@ RUN pyinstaller pyinstaller.spec \
 # We need staticx main as version wasn't released yet for PyInstaller hooks throwing on non elfs.
 # Removed build isolation as from some reason there's an issue with scons on the isolated env.
 # hadolint ignore=DL3003
-RUN if [ "$(uname -m)" = "aarch64" ]; then \
+RUN if [ "$PYINSTALLER_MODE" != "onedir" ] && [ "$(uname -m)" = "aarch64" ]; then \
         git clone  https://github.com/Granulate/staticx.git && \
         cd staticx && \
         git checkout 33eefdadc72832d5aa67c0792768c9e76afb746d && \
@@ -293,7 +296,9 @@ RUN if [ "$(uname -m)" = "aarch64" ]; then \
         python3 -m pip install --no-cache-dir . ; \
     fi
 
-RUN yum install -y patchelf upx && yum clean all
+RUN if [ "$PYINSTALLER_MODE" != "onedir" ]; then \
+        yum install -y patchelf upx && yum clean all ; \
+    fi
 
 COPY ./scripts/list_needed_libs.sh ./scripts/list_needed_libs.sh
 # staticx packs dynamically linked app with all of their dependencies, it tries to figure out which dynamic libraries are need for its execution
@@ -302,7 +307,9 @@ COPY ./scripts/list_needed_libs.sh ./scripts/list_needed_libs.sh
 # and make staticx pack them as well.
 # hadolint ignore=SC2086
 RUN set -e; \
-    if [ "$STATICX" = "true" ]; then \
+    if [ "$PYINSTALLER_MODE" = "onedir" ]; then \
+        mv dist/gprofiler dist/gprofiler.output ; \
+    elif [ "$STATICX" = "true" ]; then \
         LIBS=$(./scripts/list_needed_libs.sh) && \
         staticx $LIBS dist/gprofiler dist/gprofiler.output ; \
     else \
